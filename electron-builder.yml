@@ -1,0 +1,37 @@
+appId: dev.mtzstudios.videoeditor
+productName: Video Editor
+copyright: Copyright © 2026 MTZ Studios
+directories:
+  output: release
+  buildResources: build
+files:
+  - out/**
+  - package.json
+# ffmpeg/ffprobe are native executables — they can't be spawned from inside
+# app.asar, so unpack them (bin-paths.ts rewrites the path to app.asar.unpacked).
+asarUnpack:
+  - '**/node_modules/ffmpeg-static/**'
+  - '**/node_modules/ffprobe-static/**'
+# Export fonts for libass, staged next to the burned subtitles at export time.
+extraResources:
+  - from: resources/fonts
+    to: fonts
+    filter:
+      - '**/*.ttf'
+      - '**/*.otf'
+      - 'OFL-*.txt'
+  - from: resources/clip-studio
+    to: clip-studio
+    filter:
+      - '*.png'
+win:
+  target:
+    - nsis
+  extraFiles:
+    - from: scripts/render.cjs
+      to: render.cjs
+    - from: scripts/import-reel.cjs
+      to: import-reel.cjs
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

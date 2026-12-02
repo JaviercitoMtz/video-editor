@@ -1,0 +1,228 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Interface tokens (docs/interfaz.md). The values live in tailwind.config.js;
+   these variables expose them to plain CSS and inline styles. */
+:root {
+  --bg0: theme('colors.bg0');
+  --bg1: theme('colors.bg1');
+  --bg2: theme('colors.bg2');
+  --bg3: theme('colors.bg3');
+  --bg4: theme('colors.bg4');
+  --line: theme('colors.line');
+  --line2: theme('colors.line2');
+  --tx1: theme('colors.tx1');
+  --tx2: theme('colors.tx2');
+  --tx3: theme('colors.tx3');
+  --acc: theme('colors.acc');
+  --pri: theme('colors.pri');
+  --ia: theme('colors.ia');
+  --ia-bg: theme('colors.ia-bg');
+  --ok: theme('colors.ok');
+  --warn: theme('colors.warn');
+  --danger: theme('colors.danger');
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+/* The interface uses the system face (Segoe UI). Subtitle families are set
+   explicitly by the viewer (jassub/ASS) and by the export, never inherited. */
+body {
+  overflow: hidden;
+  background: var(--bg0);
+  color: var(--tx1);
+  font-family: theme('fontFamily.sans');
+  font-size: 13px;
+  line-height: 1.4;
+  text-rendering: optimizeLegibility;
+}
+
+/* Numbers and times keep their width while they change. */
+input[type='number'],
+kbd,
+time,
+output,
+.font-mono,
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button,
+[role='button'],
+select,
+input[type='range'] {
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    opacity 160ms ease,
+    transform 100ms ease;
+}
+
+button:not(:disabled):active,
+[role='button']:not([aria-disabled='true']):active {
+  transform: translateY(1px);
+}
+
+/* One focus ring everywhere: 2 px acc with 2 px of separation. */
+:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
+
+input[type='range'] {
+  accent-color: var(--acc);
+  min-height: 28px;
+}
+
+input[type='checkbox'] {
+  accent-color: var(--acc);
+  height: 16px;
+  width: 16px;
+}
+
+::selection {
+  background: rgb(76 194 255 / 40%);
+}
+
+* {
+  scrollbar-color: var(--line2) var(--bg1);
+  scrollbar-width: thin;
+}
+
+.sr-only-focusable {
+  position: fixed;
+  left: 12px;
+  top: 8px;
+  z-index: 100;
+  transform: translateY(-180%);
+}
+
+.sr-only-focusable:focus {
+  transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+/* Effects library previews. Each effect has its own still pose (readable with
+   reduced motion and in screenshots) and, when motion is allowed, a short loop
+   that explains it before insertion. Colours come from the tokens. */
+.effect-preview {
+  position: relative;
+  display: block;
+  height: 46px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background:
+    linear-gradient(90deg, transparent 49%, rgb(255 255 255 / 0.05) 50%, transparent 51%),
+    linear-gradient(0deg, transparent 49%, rgb(255 255 255 / 0.05) 50%, transparent 51%),
+    var(--bg0);
+}
+
+.effect-preview__frame {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform, filter, opacity;
+}
+
+.effect-preview__subject,
+.effect-preview__ghost {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+}
+
+.effect-preview__subject {
+  border: 2px solid var(--acc);
+  background: rgb(76 194 255 / 0.28);
+  box-shadow: 0 0 12px rgb(76 194 255 / 0.2);
+}
+
+/* The ghost marks where the subject starts or the other end of its motion. */
+.effect-preview__ghost {
+  display: none;
+  border: 1.5px dashed var(--tx3);
+}
+
+/* Still poses. */
+.effect-preview--shake .effect-preview__subject { transform: translate(3px, -2px); }
+.effect-preview--shake .effect-preview__ghost { display: block; transform: translate(-4px, 2px); }
+.effect-preview--zoom-in .effect-preview__subject { transform: scale(1.35); }
+.effect-preview--zoom-in .effect-preview__ghost { display: block; z-index: 1; transform: scale(0.6); }
+.effect-preview--zoom-out .effect-preview__subject { transform: scale(0.6); }
+.effect-preview--zoom-out .effect-preview__ghost { display: block; transform: scale(1.35); }
+.effect-preview--pulse .effect-preview__subject { box-shadow: 0 0 0 4px rgb(76 194 255 / 0.3), 0 0 0 9px rgb(76 194 255 / 0.12); }
+.effect-preview--wiggle .effect-preview__subject { transform: rotate(-14deg); }
+.effect-preview--wiggle .effect-preview__ghost { display: block; transform: rotate(14deg); }
+.effect-preview--spin .effect-preview__subject { transform: rotate(45deg); }
+.effect-preview--spin .effect-preview__ghost { display: block; width: 36px; height: 36px; border: 2px solid var(--tx3); border-radius: 50%; border-right-color: transparent; border-bottom-color: transparent; transform: rotate(20deg); }
+.effect-preview--glitch .effect-preview__subject { box-shadow: 4px 0 #ff4d6d, -4px 0 #2de2e6; }
+.effect-preview--blur .effect-preview__subject { filter: blur(2.5px); }
+.effect-preview--flash .effect-preview__frame { background: radial-gradient(circle, rgb(255 255 255 / 0.85) 0%, rgb(255 255 255 / 0.25) 35%, transparent 70%); }
+.effect-preview--vignette .effect-preview__frame,
+.effect-preview--program-fade .effect-preview__frame { background: rgb(76 194 255 / 0.22); }
+.effect-preview--vignette .effect-preview__frame::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 62% 48%, transparent 35%, #0008 70%, #000e 100%);
+}
+.effect-preview--program-fade .effect-preview__frame::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 15%, #000c 65%, #000 100%);
+}
+
+/* Loops, only when motion is allowed. */
+@media (prefers-reduced-motion: no-preference) {
+  .effect-preview--shake .effect-preview__subject { animation: fx-preview-shake 0.45s infinite; }
+  .effect-preview--zoom-in .effect-preview__subject { animation: fx-preview-zoom-in 1.3s infinite; }
+  .effect-preview--zoom-out .effect-preview__subject { animation: fx-preview-zoom-out 1.3s infinite; }
+  .effect-preview--pulse .effect-preview__subject { animation: fx-preview-pulse 0.8s infinite; }
+  .effect-preview--wiggle .effect-preview__subject { animation: fx-preview-wiggle 0.9s infinite; }
+  .effect-preview--spin .effect-preview__subject { animation: fx-preview-spin 1.5s linear infinite; }
+  .effect-preview--blur .effect-preview__subject { animation: fx-preview-blur 1.5s infinite; }
+  .effect-preview--flash .effect-preview__frame { animation: fx-preview-flash 1.2s infinite; }
+  .effect-preview--glitch .effect-preview__subject { animation: fx-preview-glitch 0.7s steps(2) infinite; }
+  .effect-preview--program-fade .effect-preview__frame::after { animation: fx-preview-fade 1.8s infinite; }
+}
+
+@keyframes fx-preview-shake { 25% { transform: translate(4px, -2px); } 50% { transform: translate(-3px, 3px); } 75% { transform: translate(2px, 2px); } }
+@keyframes fx-preview-zoom-in { 0%, 15% { transform: scale(0.6); } 75%, 100% { transform: scale(1.35); } }
+@keyframes fx-preview-zoom-out { 0%, 15% { transform: scale(1.35); } 75%, 100% { transform: scale(0.6); } }
+@keyframes fx-preview-pulse { 50% { transform: scale(1.28); } }
+@keyframes fx-preview-wiggle { 0%, 100% { transform: rotate(-14deg); } 50% { transform: rotate(14deg); } }
+@keyframes fx-preview-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+@keyframes fx-preview-blur { 0%, 100% { filter: blur(0); } 50% { filter: blur(5px); } }
+@keyframes fx-preview-flash { 0% { opacity: 0; } 12% { opacity: 1; } 40%, 100% { opacity: 0; } }
+@keyframes fx-preview-glitch { 25% { transform: translateX(-4px); box-shadow: 6px 0 #ff4d6d, -4px 0 #2de2e6; } 65% { transform: translateX(3px); box-shadow: -5px 0 #ff4d6d, 5px 0 #2de2e6; } }
+@keyframes fx-preview-fade { 0% { opacity: 0; } 70%, 100% { opacity: 1; } }

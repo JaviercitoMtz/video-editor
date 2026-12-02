@@ -1,0 +1,55 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { createProject } from '@shared/document/ops'
+import { PlaybackController } from './PlaybackController'
+
+afterEach(() => vi.unstubAllGlobals())
+
+function playbackAt(playhead: number, rate: number) {
+  let nextFrame: FrameRequestCallback
+  vi.stubGlobal('performance', { now: () => 100 })
+  vi.stubGlobal('requestAnimationFrame', (frame: FrameRequestCallback) => { nextFrame = frame; return 1 })
+  const onAdvance = vi.fn()
+  const onEnded = vi.fn()
+  const player = new PlaybackController({ onAdvance, onEnded })
+  const doc = createProject({ name: 'Reloj', width: 1080, height: 1920, fps: 30 })
+  player.setDoc({ ...doc, tracks: [{ id: 'text', kind: 'text', clips: [
+    { id: 'caption', start: 0, end: 60, text: 'Inicio', source: 'manual', style: {
+      fontFamily: 'Roboto', fontSize: 80, x: 0.5, y: 0.5, color: '#ffffff', italic: false, align: 'center'
+    } }
+  ] }] })
+  player.seek(playhead)
+  player.setPlaybackRate(rate)
+  player.play()
+  return { onAdvance, onEnded, frame: (timestamp: number) => nextFrame(timestamp) }
+}
+
+it.each([1, 15])('plays from zero when the first animation frame is %i ms early', (early) => {
+  const { frame, onAdvance, onEnded } = playbackAt(0, 1)
+  frame(100 - early)
+  expect(onAdvance).toHaveBeenLastCalledWith(0)
+  frame(116)
+  expect(onAdvance).toHaveBeenLastCalledWith(0.016)
+  expect(onEnded).not.toHaveBeenCalled()
+})
+
+it('stops at zero when reverse playback reaches the start', () => {
+  const { frame, onAdvance, onEnded } = playbackAt(0.02, -1)
+  frame(85)
+  expect(onEnded).not.toHaveBeenCalled()
+  frame(120)
+  expect(onAdvance).toHaveBeenLastCalledWith(0)
+  expect(onEnded).toHaveBeenCalledOnce()
+})
+
+it('does not flatten the whole timeline for an already active source between pool refreshes', () => {
+  const player = new PlaybackController({ onAdvance: vi.fn(), onEnded: vi.fn() })
+  const doc = createProject({ name: 'Largo', width: 640, height: 360 })
+  doc.assets = [{ id: 'solid', type: 'color', name: 'Solid', color: '#abcdef', duration: 0 }]
+  doc.tracks = [{ id: 'video', kind: 'video', clips: [
+    { id: 'clip', assetId: 'solid', start: 0, inPoint: 0, outPoint: 10 }
+  ] }]
+  player.setDoc(doc)
+  const flatten = vi.spyOn(doc.tracks, 'flatMap')
+  player.renderAt(1 / 30)
+  expect(flatten).not.toHaveBeenCalled()
+})

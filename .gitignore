@@ -1,0 +1,11 @@
+node_modules/
+out/
+dist/
+release/
+.vite/
+*.tsbuildinfo
+*.log
+.DS_Store
+tests/fixtures/*.mp4
+tests/fixtures/*.png
+!tests/fixtures/.gitkeep
