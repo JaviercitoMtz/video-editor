@@ -13,7 +13,8 @@ export interface ReelMedia {
   speedLines?: readonly FileAsset[]
 }
 
-export interface ReelIdentity { key: string; name: string }
+export type PreviousReel = Pick<NonNullable<ProjectDocument['reelImport']>, 'key' | 'batch'>
+export interface ReelIdentity { key: string; name: string; previous?: PreviousReel }
 
 const W = REEL_WIDTH
 const H = REEL_HEIGHT
@@ -86,7 +87,8 @@ export function convertReel(plan: ReelPlan, media: ReelMedia, identity: ReelIden
   if (source.type !== 'video' || !width || !height || !source.duration) throw new Error('La fuente debe ser un video con dimensiones y duración.')
   const assets = new Map<string, ProjectDocument['assets'][number]>()
   const tracks: Track[] = []
-  const batch = `clip-studio:${reelHash(identity.key)}`
+  // A saved reel's batch also seeds its clip, group and A/V link IDs.
+  const batch = identity.previous?.key === identity.key ? identity.previous.batch : `mtz-reel:${reelHash(identity.key)}`
   const origin = (ref: string, label: string): ClipOrigin => ({ by: 'agent', batch, ref, label })
   const id = (ref: string) => `reel-${reelHash(batch + '/' + ref)}`
   const mediaId = (asset: FileAsset) => {
@@ -275,7 +277,7 @@ export function convertReel(plan: ReelPlan, media: ReelMedia, identity: ReelIden
   const titleClips: TextClip[] = []
   if (plan.title) {
     const { text, start, end } = plan.title
-    // Later DOM overlays in Clip Studio hide the title behind the image's
+    // Later DOM overlays in MTZ reel hide the title behind the image's
     // black background, while its camera and animation keep progressing.
     const ranges = partition(start, end, rangeBoundaries(plan.images))
     for (const range of ranges) {

@@ -8,8 +8,13 @@ export interface TextStylePreset {
   apply: (current: TextStyle) => TextStyle
 }
 
+export function findTextPreset(id: string) {
+  const canonical = id === 'clip-studio' ? 'mtz-reel' : id // Compatibility with pre-0.1.1 API clients.
+  return TEXT_PRESETS.find(preset => preset.id === canonical)
+}
+
 // Style presets common in YouTube-style subtitles/text overlays. Each preset
-// keeps positioning and content fields untouched. Clip Studio also sets type.
+// keeps positioning and content fields untouched. MTZ reel also sets type.
 export const TEXT_PRESETS: TextStylePreset[] = [
   {
     id: 'youtube-bold',
@@ -107,8 +112,8 @@ export const TEXT_PRESETS: TextStylePreset[] = [
     })
   },
   {
-    id: 'clip-studio',
-    name: 'Clip Studio',
+    id: 'mtz-reel',
+    name: 'Reel MTZ',
     apply: (s) => ({
       ...s,
       fontFamily: 'Montserrat',

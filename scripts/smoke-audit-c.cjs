@@ -347,6 +347,8 @@ async function subtitleChecks({ page, api, app, command, load, read, openPanel, 
     })
   }, segments)
   try {
+    const legacyPreset = 'clip-studio' // Compatibility with pre-0.1.1 API clients.
+    assert.ok(!JSON.stringify(await api('/capabilities')).includes(legacyPreset))
     for (const asset of [color, image, silence]) {
       await load(subtitleFixture(asset))
       await command('setProjectName', { name: 'Nombre anterior' })
@@ -358,6 +360,7 @@ async function subtitleChecks({ page, api, app, command, load, read, openPanel, 
       await status('No se detectó voz').waitFor()
       await unchanged(before)
       const result = await waitJob({})
+      assert.equal((await api('/auto-subtitles', { preset: legacyPreset })).added, 0)
       assert.deepEqual({ added: result.added, segments: result.segments, preserved: result.preserved },
         { added: 0, segments: [], preserved: 2 })
       await unchanged(before)
@@ -389,11 +392,14 @@ async function subtitleChecks({ page, api, app, command, load, read, openPanel, 
       }
     }, segments)
     try {
-      const replaced = await waitJob({})
+      const replaced = await waitJob({ preset: legacyPreset })
       assert.equal(replaced.preserved, 2)
       assert.equal(replaced.added, 1)
       assert.deepEqual(replaced.segments, segments)
       assertReplaced(replaced.doc)
+      const generated = readCaptions(replaced.doc).find(clip => clip.text === 'Subtítulo nuevo')
+      assert.equal(generated.style.fontWeight, 900)
+      assert.equal(generated.style.fontFamily, 'Montserrat')
       await command('undo')
       await unchanged(beforeApi)
       assert.equal(await disabled(undo), true)

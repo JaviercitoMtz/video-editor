@@ -71,7 +71,7 @@ function framing(value: RecordValue, ref: string, width: number, height: number,
 const CAMERA_FIELDS = ['alto', 'limite', 'cx', 'cy']
 const LIST_FIELDS = ['tramos', 'encuadres', 'subs', 'vinetas', 'inclinados', 'imagenes', 'sonidos', 'zooms']
 
-// Port of the Clip Studio armar.py timeline rules. No file access or editor state.
+// Port of the MTZ reel armar.py timeline rules. No file access or editor state.
 export function planReel(value: unknown, source: { width: number; height: number; duration: number }) {
   const reel = object(value, 'raíz')
   reelSource(reel)
@@ -79,7 +79,7 @@ export function planReel(value: unknown, source: { width: number; height: number
   const add = (ref: string, type: ReelNotice['type'], reason: string): void => { notices.push({ ref, type, reason }) }
   const checkFields = (item: RecordValue, ref: string, supported: string[]): void => {
     for (const key of Object.keys(item)) {
-      if (!supported.includes(key)) add(`${ref}/${key}`, 'omitted', 'Campo sin equivalente en la plantilla de Clip Studio.')
+      if (!supported.includes(key)) add(`${ref}/${key}`, 'omitted', 'Campo sin equivalente en la plantilla del reel MTZ.')
     }
   }
   checkFields(reel, 'reel', ['fuente', 'gamma', 'encuadre', 'personas', 'titulo', 'salida', ...LIST_FIELDS])

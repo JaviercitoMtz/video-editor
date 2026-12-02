@@ -1,15 +1,38 @@
 import { app } from 'electron'
 import { promises as fs } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { convertReel } from '@shared/clip-studio/convert'
-import { IMAGE_EXTENSIONS, planReel, reelSource, SOUND_EXTENSIONS } from '@shared/clip-studio/reel'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { convertReel, type PreviousReel } from '@shared/reel/convert'
+import { IMAGE_EXTENSIONS, planReel, reelSource, SOUND_EXTENSIONS } from '@shared/reel/reel'
 import { isRecord } from '@shared/document/validation'
-import type { FileAsset } from '@shared/types/document'
+import type { FileAsset, ProjectDocument } from '@shared/types/document'
 import { probe } from './media'
 
 async function isFile(path: string): Promise<boolean> {
   return (await fs.stat(path).catch(() => null))?.isFile() === true
+}
+
+function overlayFolder(): string {
+  return app.isPackaged ? join(process.resourcesPath, 'reel') : join(__dirname, '../../resources/reel')
+}
+
+// Saved projects store absolute media paths. Restrict relocation to the four
+// shipped overlays. If the installation moved, verify reel provenance too.
+export async function restoreReelOverlayPaths(doc: ProjectDocument): Promise<void> {
+  const legacy = /(?:^|[\\/])resources[\\/]clip-studio[\\/](vignette|speed-lines-[012])\.png$/i // Compatibility with v0.1.0 resources.
+  const candidates = doc.assets.filter((a): a is FileAsset => a.type === 'image' && legacy.test(a.path))
+  if (!candidates.length) return
+  const folder = overlayFolder()
+  const generated = new Set(doc.tracks.flatMap(track => track.kind === 'video'
+    ? track.clips.filter(clip => clip.origin?.by === 'agent' && /^(vinetas:|titulo\/lineas\/)/.test(clip.origin.ref ?? '')).map(clip => clip.assetId)
+    : []))
+  await Promise.all(candidates.map(async asset => {
+    const local = relative(dirname(dirname(asset.path)), dirname(folder)) === ''
+    if ((local || generated.has(asset.id)) && !await isFile(asset.path)) {
+      const [, name] = legacy.exec(asset.path)!
+      asset.path = join(folder, name.toLowerCase() + '.png')
+    }
+  }))
 }
 
 async function existingFile(path: string, piece: string): Promise<string> {
@@ -48,7 +71,15 @@ async function libraryFile(
   throw new Error(`reel.json · ${ref}: «${name}» no existe en ${library} ni en ${snapshot}`)
 }
 
-export async function readReelFolder(folder: string) {
+export async function reelLibraryHome(env = process.env, userDir = homedir()): Promise<string> {
+  const configured = env.MTZ_REEL_HOME ?? env.CLIP_STUDIO_HOME // Compatibility with older asset libraries.
+  if (configured !== undefined) return resolve(configured)
+  const preferred = join(userDir, '.mtz-reel')
+  if ((await fs.stat(preferred).catch(() => null))?.isDirectory()) return preferred
+  return join(userDir, '.clip-studio') // Compatibility with the original default library.
+}
+
+export async function readReelFolder(folder: string, previous?: PreviousReel) {
   const path = await fs.realpath(folder).catch(() => { throw new Error(`No existe la carpeta del reel: ${folder}`) })
   const spec = await existingFile(join(path, 'reel.json'), 'lista de ediciones')
   let raw: unknown
@@ -70,8 +101,8 @@ export async function readReelFolder(folder: string) {
     throw new Error(`reel.json · fuente: no es un video válido (${sourcePath})`)
   }
   const plan = planReel(raw, { width: source.width, height: source.height, duration: source.duration })
-  const home = resolve(process.env.CLIP_STUDIO_HOME || join(homedir(), '.clip-studio'))
-  const overlays = app.isPackaged ? join(process.resourcesPath, 'clip-studio') : join(__dirname, '../../resources/clip-studio')
+  const home = await reelLibraryHome()
+  const overlays = overlayFolder()
   const imagePromises = plan.images.map(async (image): Promise<[string, FileAsset]> => {
     let imagePath: string
     if (image.file) {
@@ -96,7 +127,7 @@ export async function readReelFolder(folder: string) {
   ])
   const key = process.platform === 'win32' ? path.toLowerCase() : path
   const converted = convertReel(plan, { source, images: new Map(images), sounds: new Map(sounds), vignette, speedLines },
-    { key, name: basename(path) })
+    { key, name: basename(path), previous })
   const html = await fs.readFile(join(path, 'index.html'), 'utf8').catch(() => '')
   if (html.includes('data-composition-id=') && !html.includes('Plantilla fija del reel estilo TikTok')) {
     converted.notices.push({

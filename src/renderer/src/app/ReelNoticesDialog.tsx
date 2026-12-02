@@ -1,5 +1,5 @@
-import type { ReelNotice } from '@shared/clip-studio/reel'
-import type { regenerateReel } from '@shared/clip-studio/regenerate'
+import type { ReelNotice } from '@shared/reel/reel'
+import type { regenerateReel } from '@shared/reel/regenerate'
 import { clipTimelineEnd } from '@shared/document/ops'
 import { Badge, Dialog } from '@renderer/ui'
 
@@ -52,7 +52,7 @@ export function ReelNoticesDialog({ open, onClose, entries }: { open: boolean; o
       onClose={onClose}
       size="lg"
       title="Avisos del reel"
-      description={`${entries.length} ${entries.length === 1 ? 'aviso' : 'avisos'} del último reel de Clip Studio que abriste. La referencia identifica la pieza en reel.json.`}
+      description={`${entries.length} ${entries.length === 1 ? 'aviso' : 'avisos'} del último reel MTZ que abriste. La referencia identifica la pieza en reel.json.`}
     >
       {!groups.length && <p className="text-body text-tx3">No hay avisos.</p>}
       <div className="flex flex-col gap-5">

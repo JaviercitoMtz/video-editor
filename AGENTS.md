@@ -302,7 +302,7 @@ curl -s -X POST http://127.0.0.1:7899/auto-subtitles -H "Content-Type: applicati
 ```
 
 - Presets: `youtube-bold` (default), `thick-outline`, `drop-shadow`,
-  `yellow-highlight`, `neon-cyan`, `minimal-white`, `clip-studio`. `style` overrides on top.
+  `yellow-highlight`, `neon-cyan`, `minimal-white`, `mtz-reel`. `style` overrides on top.
 - `language` (ISO code, e.g. `"es"`): ALWAYS set it when you know the spoken
   language — auto-detection on small models mis-detects and hallucinates.
   `model`: `tiny` (default, fastest) | `base` | `small` (CPU/WASM) | `large`
@@ -324,7 +324,7 @@ curl -s -X POST http://127.0.0.1:7899/auto-subtitles -H "Content-Type: applicati
   in timeline time WITHOUT editing — use it to preview, or when you need to
   edit around speech (e.g. cut filler words with `removeTimeRanges`).
 
-### Text styling and Clip Studio
+### Text styling and the MTZ reel preset
 
 `fontSize` is the CSS em size in pixels at the project canvas resolution.
 `fontWeight` accepts numeric CSS weights 100–900. A legacy `bold: true`
@@ -356,10 +356,10 @@ canvas px, positive right and down. Old presets and migrated clips retain their
 diagonal shadow approximation until an axis is edited. `shadowBlur` is a
 distance approximation in ASS and explicit axis offsets take priority.
 
-The **Clip Studio** preset sets Montserrat 900, 80 px, `uppercase: true`, a
+The **Reel MTZ** preset sets Montserrat 900, 80 px, `uppercase: true`, a
 9 px black outline and a 6 px black downward shadow. It keeps the clip's
 position and `style.color`. For speaker colors, assign `style.color` per clip
-using the reel palette (Clip Studio defaults to `#FFC61A` for `j` and
+using the reel palette (MTZ reel defaults to `#FFC61A` for `j` and
 `#FFFFFF` for `o`). `uppercase` applies at render time and keeps the original
 text and word timing editable.
 
@@ -437,7 +437,7 @@ node "C:/apps/Video Editor/render.cjs" --project "C:/projects/mi-video.json" --o
 - Render uses an isolated temporary profile and leaves the open editor and its
   Agent API alone. Ctrl+C cancels the render and removes the partial output.
 
-### Import a Clip Studio reel
+### Import an MTZ reel
 
 Build the checkout with `npm run build`, then point the importer at the
 **folder containing `reel.json`**.
@@ -464,18 +464,21 @@ exit. Set `VIDEO_EDITOR_SMOKE_KEEP=1` to keep a profile and its diagnostics.
   the new document and revision, `recoveryId`, `notices`, `regenerated`,
   and the merge `report`. The previous state is saved as **Antes de abrir**
   under **Recuperar copias** before the open or regeneration commits.
-- **UI** — **Archivo ▸ Abrir reel de Clip Studio…**. Choose the reel folder, then
+- **UI** — **Archivo ▸ Abrir reel MTZ…**. Choose the reel folder, then
   read the import notices with **Archivo ▸ Avisos del reel** (also flagged in the
   top bar). Save the resulting project with the
   usual project save action.
 
 The importer reads the source and assets in place. Local image paths must
 stay inside the reel folder after resolving links. Named assets use
-`CLIP_STUDIO_HOME` (default `~/.clip-studio`), the image index when needed,
+`MTZ_REEL_HOME` (default `~/.mtz-reel`), the image index when needed,
 and the previous render's `assets/img` or `assets/sfx` as fallbacks. Source,
 image and sound errors name the source piece or missing file.
 
-| Reel field | Editable editor pieces |
+For compatibility, the API accepts the legacy preset ID `clip-studio`. The importer reads `CLIP_STUDIO_HOME` when `MTZ_REEL_HOME` is unset and falls back to `~/.clip-studio` when neither variable is set and the new default folder is absent.
+Previously imported projects retain their reel identity, clip references and owner decisions on regeneration.
+
+| MTZ reel field | Editable editor pieces |
 |---|---|
 | `fuente`, `tramos` | Original video asset, trimmed video clips and voice clips. A section splits at changes in framing, zoom or tilt. |
 | `encuadre`, `encuadres`, `zooms` | Source crop and transform of each video fragment. Temporary framing inherits base settings. A 1× zoom can pan. |
@@ -489,7 +492,7 @@ image and sound errors name the source piece or missing file.
 | `salida` | Global fade effect after text, silent freeze frame and voice fade-out. Default 0.8 s fade and 0.5 s hold. `false` yields a hard cut. |
 
 All reel positions begin in source time. The importer removes trimmed gaps
-and rounds mapped event positions to milliseconds using the Clip Studio
+and rounds mapped event positions to milliseconds using the MTZ reel
 rules. It writes schema 3 with a 1080×1920 canvas at 30 fps. `notices`
 identifies dropped, approximated and style-warning pieces by `ref`, including
 subtitles suppressed by a title. The HTML renderer's custom layers outside

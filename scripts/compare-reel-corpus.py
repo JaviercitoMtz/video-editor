@@ -1,8 +1,8 @@
-"""Compare headless Video Editor renders against the original Clip Studio MP4s.
+"""Compare headless Video Editor renders against the original MTZ reel MP4s.
 
 Input is the temp directory reported by smoke-reel-corpus.cjs. Render selected
 projects there as <id>.editor.mp4 before running. Requires ffmpeg, ffprobe,
-NumPy and Pillow. Reads reference material without writing into Clip Studio.
+NumPy and Pillow. Reads reference material without modifying the reel library.
 """
 import argparse
 import json

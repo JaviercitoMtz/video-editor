@@ -399,7 +399,7 @@ export function AgentClipsPanel() {
             <li className="flex gap-2">
               <IconAbrirReel size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-tx3" />
               <span>
-                <span className="text-tx1">Archivo ▸ Abrir reel de Clip Studio</span> monta el short y deja cada pieza pendiente de revisión.
+                <span className="text-tx1">Archivo ▸ Abrir reel MTZ</span> monta el short y deja cada pieza pendiente de revisión.
               </span>
             </li>
             <li className="flex gap-2">

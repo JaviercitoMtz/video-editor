@@ -280,7 +280,8 @@ async function testReelImport({ app, page, profile, api, sample }) {
   await fs.mkdir(folder)
   const spec = path.join(folder, 'reel.json')
   const write = (first, second) => fs.writeFile(spec, JSON.stringify({
-    fuente: sample, tramos: [[0, 1.8]], subs: [[0.1, first, 'j'], [1.1, second, 'o']]
+    fuente: sample, tramos: [[0, 1.8]], titulo: { de: 0, a: 0.3, texto: 'Inicio' },
+    vinetas: [{ de: 0.6, a: 1 }], subs: [[0.4, first, 'j'], [1.1, second, 'o']]
   }))
   const captions = state => state.doc.tracks.find(track => track.id === 'reel-subtitles').clips
   await api('/command', { op: 'setProjectName', name: 'Edición antes del reel' })
@@ -304,6 +305,28 @@ async function testReelImport({ app, page, profile, api, sample }) {
   const recovered = await page.evaluate(id => window.api.readRecovery(id), fresh.recoveryId)
   assert.equal(recovered.doc.name, 'Edición antes del reel')
 
+  const legacy = structuredClone(fresh.doc)
+  const oldFolder = 'clip-studio' // Compatibility fixture for v0.1.0 resources and batch IDs.
+  assert.ok(legacy.reelImport.batch.startsWith('mtz-reel:'))
+  legacy.id = legacy.reelImport.batch = legacy.reelImport.batch.replace('mtz-reel:', oldFolder + ':')
+  for (const track of legacy.tracks) for (const clip of track.clips) clip.origin.batch = legacy.reelImport.batch
+  const overlays = legacy.assets.filter(a => a.type === 'image')
+  assert.equal(overlays.length, 4)
+  for (const asset of overlays) {
+    asset.path = path.join(profile, 'old-install', 'resources', oldFolder, path.basename(asset.path))
+  }
+  const saved = path.join(profile, 'legacy-reel.json')
+  await fs.writeFile(saved, JSON.stringify(legacy))
+  await api('/load-project', { path: saved, force: true })
+  const opened = (await api('/doc')).doc
+  for (const asset of overlays) {
+    const restored = opened.assets.find(a => a.id === asset.id)
+    assert.equal(restored.path, fresh.doc.assets.find(a => a.id === asset.id).path)
+    await fs.access(restored.path)
+  }
+  assert.deepEqual(opened.tracks, legacy.tracks)
+  assert.equal((await api('/verify', {})).report.valid, true)
+
   await api('/command', { op: 'select', clipId: captions(fresh)[0].id })
   await page.locator('#timeline').focus()
   await page.keyboard.press('Delete')
@@ -314,6 +337,7 @@ async function testReelImport({ app, page, profile, api, sample }) {
   assert.equal(stale.code, 'revision_conflict')
   const regenerated = await api('/import-reel', { path: folder, force: true, expectedRevision: edited.revision })
   assert.equal(regenerated.regenerated, true)
+  assert.equal(regenerated.doc.reelImport.batch, legacy.reelImport.batch)
   assert.equal(regenerated.report[0].reason, 'owner-deleted')
   assert.equal(regenerated.report[0].proposed.clip.text, 'no reaparece')
   assert.deepEqual(captions(regenerated).map(clip => clip.text), ['actualizado'])
@@ -332,6 +356,7 @@ async function testReelImport({ app, page, profile, api, sample }) {
   assert.equal(captions(accepted)[0].origin.touchedByUser, undefined)
   await write('no reaparece', 'cambiado')
   const kept = await api('/import-reel', { path: folder, force: true, expectedRevision: accepted.revision })
+  assert.equal(kept.doc.reelImport.batch, legacy.reelImport.batch)
   assert.deepEqual(captions(kept).map(clip => clip.text), ['segundo'])
   const acceptedEntry = kept.report.find(entry => entry.reason === 'owner-accepted')
   assert.equal(acceptedEntry.ref, captions(accepted)[0].origin.ref)
@@ -348,7 +373,7 @@ async function testReelImport({ app, page, profile, api, sample }) {
   }, folder)
   try {
     await page.getByRole('button', { name: 'Archivo', exact: true }).click()
-    await page.getByRole('menuitem', { name: /Abrir reel de Clip Studio/ }).click()
+    await page.getByRole('menuitem', { name: /Abrir reel MTZ/ }).click()
     await page.getByRole('button', { name: /avisos? del reel/ }).waitFor()
     await page.getByRole('button', { name: 'Archivo', exact: true }).click()
     await page.getByRole('menuitem', { name: /Avisos del reel/ }).click()
@@ -362,7 +387,7 @@ async function testReelImport({ app, page, profile, api, sample }) {
       delete globalThis.originalReelDialogs
     })
   }
-  return 'HTTP conflict, recovery, digest, undo and folder dialog'
+  return 'legacy overlays and provenance, HTTP conflict, recovery, undo and folder dialog'
 }
 
 async function testSilenceJobs(api, profile, template) {

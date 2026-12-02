@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { Asset, CanvasSpec, ProjectDocument, TextClip } from '@shared/types/document'
-import type { ReelNotice } from '@shared/clip-studio/reel'
+import type { PreviousReel } from '@shared/reel/convert'
+import type { ReelNotice } from '@shared/reel/reel'
 
 export type ExportResult =
   | { canceled: true }
@@ -79,8 +80,8 @@ const api = {
     ipcRenderer.invoke('project:saveTo', doc, path),
   openProject: (): Promise<{ doc: ProjectDocument; path: string } | null> =>
     ipcRenderer.invoke('project:open'),
-  openReel: (): Promise<{ doc: ProjectDocument; notices: ReelNotice[] } | null> =>
-    ipcRenderer.invoke('project:openReel'),
+  openReel: (previous?: PreviousReel): Promise<{ doc: ProjectDocument; notices: ReelNotice[] } | null> =>
+    ipcRenderer.invoke('project:openReel', previous),
   autosave: (
     doc: ProjectDocument,
     projectPath: string | null,

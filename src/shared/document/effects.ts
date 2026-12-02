@@ -249,7 +249,7 @@ export function pixelEffectFilter(
   }
 }
 
-// The ellipse and its alpha stops match the Clip Studio overlay.
+// The ellipse and its alpha stops match the MTZ reel overlay.
 export const VIGNETTE_RADII = { x: 0.62, y: 0.48 }
 export const VIGNETTE_STOPS = [
   [0.35, 0], [0.7, 0.55], [1, 0.92]

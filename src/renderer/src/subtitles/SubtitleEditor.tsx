@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { TextClip, TextStyle } from '@shared/types/document'
 import { mergeTextStyle } from '@shared/subtitles/text-style'
 import { useEditorStore } from '@renderer/store/editor-store'
-import { TEXT_PRESETS } from './text-presets'
+import { findTextPreset, TEXT_PRESETS } from './text-presets'
 import { FONTS } from './text-defaults'
 import { Button as UiButton, buttonClass as buttonClassFor, controlClass } from '@renderer/ui'
 import { IconTextosEnLote } from '@renderer/ui/icons'
@@ -69,7 +69,7 @@ export function SubtitleEditorButton() {
   const [filters, setFilters] = useState<TextFilters>(allFilters)
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [shift, setShift] = useState('')
-  const [preset, setPreset] = useState('clip-studio')
+  const [preset, setPreset] = useState('mtz-reel')
   const [speakerColor, setSpeakerColor] = useState('#ffc61a')
   const [status, setStatus] = useState('')
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -161,7 +161,7 @@ export function SubtitleEditorButton() {
                   <button type="button" className={buttonClass} disabled={targets.length === 0} onClick={() => setSelected(new Set())}>Limpiar selección</button>
                   <label className="flex flex-col gap-1 text-label text-tx2">Preajuste<select value={preset} onChange={event => setPreset(event.target.value)} className={inputClass}>{TEXT_PRESETS.map(item => <option key={item.id} value={item.id}>{PRESET_NAMES[item.id] ?? item.name}</option>)}</select></label>
                   <button type="button" className={buttonClass} disabled={disabled} onClick={() => {
-                    const item = TEXT_PRESETS.find(entry => entry.id === preset)
+                    const item = findTextPreset(preset)
                     if (item) apply(clip => ({ style: item.apply(clip.style) }))
                   }}>Aplicar preajuste</button>
                 </div>

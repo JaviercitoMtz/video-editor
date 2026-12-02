@@ -20,8 +20,8 @@ extraResources:
       - '**/*.ttf'
       - '**/*.otf'
       - 'OFL-*.txt'
-  - from: resources/clip-studio
-    to: clip-studio
+  - from: resources/reel
+    to: reel
     filter:
       - '*.png'
 win:

@@ -19,7 +19,7 @@ const media: ReelMedia = {
 const raw = { fuente: 'video.mp4', tramos: [[10, 13], [20, 26]] }
 const run = (spec: unknown, files = media) => convertReel(planReel(spec, source), files, { key: '/reel', name: 'Reel' })
 
-describe('Clip Studio conversion', () => {
+describe('MTZ reel conversion', () => {
   it('maps cuts, voice, the default global fade and a silent last-frame hold', () => {
     const { doc } = run(raw)
     expect(doc.schemaVersion).toBe(3)

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import type { TextClip } from '@shared/types/document'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { addTextAtPlayhead, addTextDisabledReason } from '@renderer/app/add-text'
-import { TEXT_PRESETS } from '@renderer/subtitles/text-presets'
+import { findTextPreset, TEXT_PRESETS } from '@renderer/subtitles/text-presets'
 import { AutoSubtitlesCard } from '@renderer/subtitles/AutoSubtitlesButton'
 import { PRESET_NAMES, SubtitleEditorButton } from '@renderer/subtitles/SubtitleEditor'
 import { timelineLanes } from '@renderer/timeline/track-names'
@@ -27,7 +27,7 @@ export function TextsPanel() {
   const tracks = useEditorStore((state) => state.doc.tracks)
   const selectedClipId = useEditorStore((state) => state.selectedClipId)
   const [filter, setFilter] = useState<TextFilter>('all')
-  const [preset, setPreset] = useState('clip-studio')
+  const [preset, setPreset] = useState('mtz-reel')
   const [status, setStatus] = useState('')
 
   const texts = useMemo(
@@ -51,7 +51,7 @@ export function TextsPanel() {
 
   const addTextReason = addTextDisabledReason(tracks)
   const applyToAll = (): void => {
-    const item = TEXT_PRESETS.find((entry) => entry.id === preset)
+    const item = findTextPreset(preset)
     if (!item) return
     const count = useEditorStore.getState().updateTextClips(subtitleTargets.map(({ clip }) => clip.id), (clip) => ({ style: item.apply(clip.style) }))
     setStatus(count ? `Estilo aplicado a ${count} ${count === 1 ? 'subtítulo' : 'subtítulos'}. Ctrl+Z deshace.` : 'No se aplicaron cambios.')

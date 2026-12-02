@@ -301,8 +301,8 @@ export const ACTIONS: readonly EditorAction[] = [
     ejecutar: () => runAppAction('abrir')
   },
   {
-    id: 'abrir-reel', nombre: 'Abrir reel de Clip Studio', grupo: 'Archivo', icono: IconAbrirReel,
-    palabras: ['importar reel', 'reel json', 'clip studio', 'short'],
+    id: 'abrir-reel', nombre: 'Abrir reel MTZ', grupo: 'Archivo', icono: IconAbrirReel,
+    palabras: ['importar reel', 'reel json', 'reel mtz', 'short'],
     ejecutar: () => runAppAction('abrir-reel')
   },
   {

@@ -13,7 +13,7 @@ function reel(subs: [number, string, string][], overrides = {}, media: FileAsset
 }
 const texts = (doc: ReturnType<typeof reel>) => (doc.tracks.find(t => t.kind === 'text') as TextTrack).clips
 
-describe('Clip Studio regeneration', () => {
+describe('MTZ reel regeneration', () => {
   it('keeps manual edits and additions, updates untouched pieces and retains deleted refs across generations', () => {
     const current = reel([[1, 'anterior', 'j'], [3, 'quitar', 'j'], [5, 'cambiar', 'o']])
     const clips = texts(current)

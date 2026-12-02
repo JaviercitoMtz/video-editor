@@ -109,7 +109,7 @@ export function reviewPieces(doc: ProjectDocument): ReviewPiece[] {
 export function batchName(batch: string, doc: ProjectDocument): string {
   if (!batch) return 'Sin lote'
   if (doc.reelImport?.batch === batch) return `Reel ${doc.name}`
-  if (batch.startsWith('clip-studio:')) return 'Reel de Clip Studio'
+  if (batch.startsWith('mtz-reel:') || batch.startsWith('clip-studio:') /* Compatibility with saved batches. */) return 'Reel MTZ'
   return /[\\/]/.test(batch) ? basename(batch.replace(/[\\/]+$/, '')) : batch
 }
 

@@ -310,7 +310,7 @@ async function exportParity({ app, page, profile, api }) {
     }
   })
 
-  await check('clip-studio-css-parity', async () => {
+  await check('mtz-reel-css-parity', async () => {
     const canvas = { width: 1080, height: 1920, fps }
     const text = 'Vámonos allá'
     const backdropPath = path.join(profile, 'neutral-gray.png')
@@ -341,18 +341,18 @@ async function exportParity({ app, page, profile, api }) {
     await page.getByLabel('Peso', { exact: true }).selectOption('700')
     assert.equal((await readStyle()).fontWeight, 700)
     await propertiesPanel.getByRole('tab', { name: 'Texto', exact: true }).click()
-    await page.getByLabel('Preajuste', { exact: true }).selectOption('clip-studio')
+    await page.getByLabel('Preajuste', { exact: true }).selectOption('mtz-reel')
     const { fontWeight, fontSize, outlineWidth, uppercase, shadowOffsetX, shadowOffsetY } = await readStyle()
     assert.deepEqual({ fontWeight, fontSize, outlineWidth, uppercase, shadowOffsetX, shadowOffsetY },
       { fontWeight: 900, fontSize: 80, outlineWidth: 9, uppercase: true, shadowOffsetX: 0, shadowOffsetY: 6 })
     await api('/command', { op: 'update', clipId: title, patch: { style: { shadowOffsetY: 0 } } })
     await at(0.5)
-    const out = path.join(profile, 'clip-studio-css.mp4')
+    const out = path.join(profile, 'mtz-reel-css.mp4')
     await api('/export', { path: out, settings })
     const decode = (inputArgs, input) => ff([...inputArgs, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], input)
     const exported = decode(['-ss', '0.5', '-i', out])
 
-    // The exact Fontsource WOFF2 whose SHA-256 matches the Clip Studio template.
+    // The exact Fontsource WOFF2 whose SHA-256 matches the MTZ reel template.
     const referenceFont = await fs.readFile(path.join(__dirname, '../node_modules/@fontsource/montserrat/files/montserrat-latin-900-normal.woff2'))
     const screenshot = await app.evaluate(async ({ BrowserWindow }, { canvas, text, font }) => {
       const win = new BrowserWindow({ width: canvas.width, height: canvas.height, useContentSize: true,
@@ -425,7 +425,7 @@ async function exportParity({ app, page, profile, api }) {
     legacyTitle.style = { fontFamily: 'Montserrat', bold: true, fontSize: 80, italic: false, color: '#FFFFFF',
       outlineWidth: 9, outlineColor: '#000000', x: 0.5, y: 0.5, align: 'center' }
     await set({ ...doc, schemaVersion: 2 })
-    const oldOut = path.join(profile, 'clip-studio-css-v2.mp4')
+    const oldOut = path.join(profile, 'mtz-reel-css-v2.mp4')
     await api('/export', { path: oldOut, settings })
     measured.preV3 = bounds(decode(['-ss', '0.5', '-i', oldOut]))
     assert.ok(measured.css.fill.width - measured.preV3.fill.width > tolerancePx.fill.width, JSON.stringify(measured))

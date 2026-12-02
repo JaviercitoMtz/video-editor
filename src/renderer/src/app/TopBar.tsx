@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { getDocumentTarget, assertDocumentTarget } from '@renderer/store/document-target'
 import { onProjectReplaced, replaceProject } from '@renderer/store/replace-project'
-import { isReelRegeneration, regenerateReel } from '@shared/clip-studio/regenerate'
+import { isReelRegeneration, regenerateReel } from '@shared/reel/regenerate'
 import { Button, IconButton, Menu, Tooltip, type MenuEntry } from '@renderer/ui'
 import {
   IconAbrir, IconAbrirReel, IconArchivo, IconAviso, IconDesplegar, IconDeshacer, IconError,
@@ -78,7 +78,8 @@ export function TopBar() {
         if (choice === 'save' && !(await saveSnapshot())) return
       }
       if (reel) {
-        const imported = await window.api.openReel()
+        const prior = st.doc.reelImport
+        const imported = await window.api.openReel(prior && { key: prior.key, batch: prior.batch })
         if (!imported) return
         const regenerated = isReelRegeneration(st.doc, imported.doc)
         const { doc, report } = regenerateReel(st.doc, imported.doc)
@@ -127,7 +128,7 @@ export function TopBar() {
   const noticeLabel = `${noticeCount} ${noticeCount === 1 ? 'aviso' : 'avisos'} del reel`
   const fileItems: MenuEntry[] = [
     { id: 'open', label: 'Abrir proyecto…', icon: IconAbrir, onSelect: () => void onOpen() },
-    { id: 'reel', label: 'Abrir reel de Clip Studio…', icon: IconAbrirReel, hint: 'Carpeta con reel.json', onSelect: () => void onOpen(true) },
+    { id: 'reel', label: 'Abrir reel MTZ…', icon: IconAbrirReel, hint: 'Carpeta con reel.json', onSelect: () => void onOpen(true) },
     { id: 'sep-1', type: 'separator' },
     {
       id: 'save', label: 'Guardar', icon: IconGuardar, shortcut: 'Ctrl+S',

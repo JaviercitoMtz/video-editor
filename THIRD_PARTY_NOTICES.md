@@ -12,7 +12,7 @@ en `package-lock.json`; cada paquete trae el texto de su licencia en
 |---|---|---|
 | Tipografías Anton, Bebas Neue, Montserrat, Oswald, Poppins y Roboto, con los pesos estáticos `ve-*.ttf` derivados de ellas | `resources/fonts/` | SIL Open Font License 1.1. Textos en `resources/fonts/OFL-*.txt`. |
 
-Las imágenes de `resources/clip-studio/` las genera
+Las imágenes de `resources/reel/` las genera
 `scripts/generate-reel-overlays.py` y pertenecen a este proyecto.
 
 ## Incluido en la aplicación empaquetada

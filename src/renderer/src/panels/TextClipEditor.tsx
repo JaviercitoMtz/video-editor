@@ -2,7 +2,7 @@ import { useId, useState, type ReactNode } from 'react'
 import type { TextClip, TextStyle, TextAnimIn, TextAnimOut } from '@shared/types/document'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { FONTS } from '@renderer/subtitles/text-defaults'
-import { TEXT_PRESETS } from '@renderer/subtitles/text-presets'
+import { findTextPreset, TEXT_PRESETS } from '@renderer/subtitles/text-presets'
 import { mergeTextStyle, requestedFontWeight } from '@shared/subtitles/text-style'
 import { Field, Input, Segmented, Select, controlClass } from '@renderer/ui'
 import { IconAjustesRapidos, IconColor, IconMovimiento, IconTexto, IconTransicion } from '@renderer/ui/icons'
@@ -19,7 +19,7 @@ const ANIM_IN: Array<[TextAnimIn, string]> = [
   ['pop', 'Rebote'],
   ['slide-up', 'Subir deslizando'],
   ['typewriter', 'Máquina de escribir'],
-  ['reel-title', 'Título Clip Studio']
+  ['reel-title', 'Título del reel MTZ']
 ]
 const ANIM_OUT: Array<[TextAnimOut, string]> = [
   ['none', 'Ninguna'],
@@ -52,7 +52,7 @@ function useTextStyle(clip: TextClip) {
     updateCoalesced(clip.id, { style: mergeTextStyle(clip.style, patch) }, `style.${field}`)
   }
   const applyPreset = (id: string): void => {
-    const preset = TEXT_PRESETS.find((p) => p.id === id)
+    const preset = findTextPreset(id)
     if (preset) updateClip(clip.id, { style: preset.apply(clip.style) })
   }
   return { setStyle, applyPreset, updateClip, updateCoalesced }

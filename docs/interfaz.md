@@ -255,7 +255,7 @@ bloqueada) y la **acción** con el nombre accesible y `aria-pressed`
 ## Glosario congelado
 
 Toda la interfaz, tooltips y nombres accesibles incluidos, pasa a **español**. Se
-mantienen en inglés solo los nombres propios (LUT, NVENC, Whisper, Clip Studio)
+mantienen en inglés solo los nombres propios (LUT, NVENC, Whisper, MTZ)
 y las unidades.
 
 | Término de hoy | Propuesta | Nota |
@@ -467,8 +467,9 @@ Constantes y ayuda en `app/editor-events.ts` (`PANEL_IDS`, `PANEL_EVENT`, `SOURC
   (`label` en español) y `EFFECT_LABELS` por identificador. `timeline/effect-names.ts`
   y `panels/properties-kit.tsx` solo la reexportan. Los identificadores (`shake`,
   `zoom-in`…) no se traducen: son de la API y de los proyectos guardados.
-- **Preajustes de texto**: `name` en español en `subtitles/text-presets.ts`; el `id`
-  (`youtube-bold`, `clip-studio`…) no cambia.
+- **Preajustes de texto**. Los nombres se muestran en español. **Reel MTZ**
+  usa el identificador `mtz-reel` en la API. **Archivo ▸ Abrir reel MTZ…**
+  importa la carpeta que contiene `reel.json`.
 - **Estado vacío** (`EmptyState` en `panels/PanelShell.tsx`): marco discontinuo
   `line2`, icono de 24 px en `tx3`, título opcional en `text-body` semibold, una línea
   en `text-label tx2` y como mucho una acción. Lo usan Medios, Textos, Efectos, Audio

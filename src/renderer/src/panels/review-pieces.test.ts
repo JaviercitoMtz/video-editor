@@ -36,8 +36,9 @@ describe('review pieces', () => {
     const doc = fixture()
     const pieces = reviewPieces(doc)
     expect(reviewBatches(pieces).map((batch) => batchName(batch, doc))).toEqual(['reel-01', 'Sin lote'])
-    expect(batchName('clip-studio:abc', doc)).toBe('Reel de Clip Studio')
-    expect(batchName('clip-studio:abc', { ...doc, name: 'corto', reelImport: { key: 'k', batch: 'clip-studio:abc', refs: [], deleted: [] } })).toBe('Reel corto')
+    expect(batchName('mtz-reel:abc', doc)).toBe('Reel MTZ')
+    expect(batchName('clip-studio:abc', doc)).toBe('Reel MTZ') // Compatibility with saved batches.
+    expect(batchName('mtz-reel:abc', { ...doc, name: 'corto', reelImport: { key: 'k', batch: 'mtz-reel:abc', refs: [], deleted: [] } })).toBe('Reel corto')
     expect(groupPieces(pieces).map((group) => [group.name, group.pieces.length])).toEqual([
       ['Subtítulos', 4], ['Título', 1], ['Sonido', 1]
     ])

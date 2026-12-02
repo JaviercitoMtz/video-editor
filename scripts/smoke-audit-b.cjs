@@ -236,7 +236,7 @@ async function reelNotices({ app, page, api, profile, project }) {
   const notices = exactButton(page, 'Ver 3 avisos del reel')
   const openReel = async () => {
     await planDialogs(app, { open: folder })
-    await openFileMenu(page, /Abrir reel de Clip Studio/)
+    await openFileMenu(page, /Abrir reel MTZ/)
     await notices.waitFor()
   }
   const assertNotices = async () => {

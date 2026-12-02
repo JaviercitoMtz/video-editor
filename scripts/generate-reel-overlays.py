@@ -1,12 +1,12 @@
-"""Generate the four transparent stills used by the Clip Studio importer.
+"""Generate the four transparent stills used by the MTZ reel importer.
 
-Requires Pillow. Uses the geometry and PRNG of the Clip Studio reel template.
+Requires Pillow. Uses the geometry and PRNG of the MTZ reel template.
 """
 import math
 from pathlib import Path
 from PIL import Image, ImageDraw
 
-ROOT = Path(__file__).resolve().parents[1] / "resources" / "clip-studio"
+ROOT = Path(__file__).resolve().parents[1] / "resources" / "reel"
 W, H = 1080, 1920
 MASK = (1 << 32) - 1
 

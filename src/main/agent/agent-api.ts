@@ -10,7 +10,7 @@ import { app, BrowserWindow, ipcMain } from 'electron'
 import { allowDocumentPaths, isProjectDocument, readProjectFile, writeProjectFile } from '../ipc'
 import { probe, detectSilences, ensureWhooshSfx } from '../services/media'
 import { readReelFolder } from '../services/reel-import'
-import { isReelRegeneration, regenerateReel } from '@shared/clip-studio/regenerate'
+import { isReelRegeneration, regenerateReel } from '@shared/reel/regenerate'
 import { allowPath, isPathAllowed } from '../media-access'
 import { runExport } from '../ffmpeg/runner'
 import type { ExportSettings } from '../ffmpeg/compile'
@@ -1385,7 +1385,7 @@ async function route(
       if (before.dirty && !force) {
         throw new AgentApiError(409, 'unsaved_changes', 'The open project has unsaved changes. Save it or confirm replacement.')
       }
-      const converted = await readReelFolder(folder)
+      const converted = await readReelFolder(folder, before.doc.reelImport)
       const regenerated = isReelRegeneration(before.doc, converted.doc)
       const { doc, report } = regenerateReel(before.doc, converted.doc)
       allowDocumentPaths(doc)

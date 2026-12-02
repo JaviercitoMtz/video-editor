@@ -22,9 +22,11 @@ describe('text preset typography', () => {
     }
   })
 
-  it('applies Clip Studio typography while preserving speaker color and position', () => {
+  it('applies MTZ reel typography while preserving speaker color and position', () => {
     const clip = makeTextClip(0, 'Vámonos')
-    const preset = TEXT_PRESETS.find(entry => entry.id === 'clip-studio')!
+    const preset = TEXT_PRESETS.find(entry => entry.id === 'mtz-reel')!
+    expect(preset.name).toBe('Reel MTZ')
+    expect(TEXT_PRESETS.some(entry => entry.id === 'clip-studio')).toBe(false) // Compatibility alias is API-only.
     const style = preset.apply({ ...clip.style, color: '#FFC61A', y: 0.52 })
     expect(style).toMatchObject({ fontFamily: 'Montserrat', fontWeight: 900, fontSize: 80,
       uppercase: true, outlineWidth: 9, shadowOffsetX: 0, shadowOffsetY: 6, y: 0.52, color: '#FFC61A' })

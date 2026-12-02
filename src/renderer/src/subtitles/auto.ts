@@ -11,7 +11,7 @@ import { useEditorStore, withClipOrigin } from '@renderer/store/editor-store'
 import { assertDocumentTarget, EditorConflict, getDocumentTarget, type DocumentTarget } from '@renderer/store/document-target'
 import { transcribeAudio } from './transcribe'
 import { defaultTextStyle } from './text-defaults'
-import { TEXT_PRESETS } from './text-presets'
+import { findTextPreset, TEXT_PRESETS } from './text-presets'
 import { groupWordsDetailed } from '@shared/subtitles/group'
 import { regenerateSubtitles } from '@shared/subtitles/regenerate'
 import { mergeTextStyle } from '@shared/subtitles/text-style'
@@ -225,7 +225,7 @@ export async function planAutoSubtitles(opts: AutoSubtitleOptions) {
     signal: opts.signal
   }, target)
 
-  const preset = TEXT_PRESETS.find((p) => p.id === (opts.preset ?? 'youtube-bold'))
+  const preset = findTextPreset(opts.preset ?? 'youtube-bold')
   if (opts.preset && !preset) {
     const allowed = TEXT_PRESETS.map(p => p.id).join(', ')
     throw invalidField('autoSubtitles.preset', `one of ${allowed}`, opts.preset,

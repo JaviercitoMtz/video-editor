@@ -1,4 +1,4 @@
-// Optional real corpus. Reads Clip Studio media and writes projects to temp.
+// Optional real corpus. Reads MTZ reel media and writes projects to temp.
 const { _electron } = require('playwright')
 const { execFileSync } = require('node:child_process')
 const fs = require('node:fs/promises')

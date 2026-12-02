@@ -14,7 +14,8 @@ import { promises as fs } from 'fs'
 import { dirname, isAbsolute, join } from 'path'
 
 import { probe, thumbnail, waveform, extractPcm16k, createProxy, detectSilences } from '../services/media'
-import { readReelFolder } from '../services/reel-import'
+import type { PreviousReel } from '@shared/reel/convert'
+import { readReelFolder, restoreReelOverlayPaths } from '../services/reel-import'
 
 import { cachedMediaJson } from '../services/media-cache'
 
@@ -229,6 +230,7 @@ async function readAutosaveEnvelope(path: string): Promise<AutosaveEnvelope | nu
   const versionError = projectVersionError((parsed as Partial<AutosaveEnvelope> | null)?.doc)
   if (versionError) throw new Error(versionError)
   if (!isAutosaveEnvelope(parsed)) return null
+  await restoreReelOverlayPaths(parsed.doc)
   // Old snapshots lack a dirty flag. Treat them as unsaved.
   return { ...parsed, dirty: typeof parsed.dirty === 'boolean' ? parsed.dirty : true }
 }
@@ -765,12 +767,12 @@ export function registerIpc(): void {
 
   )
 
-  ipcMain.handle('project:openReel', async (event) => {
+  ipcMain.handle('project:openReel', async (event, previous?: PreviousReel) => {
     const win = BrowserWindow.fromWebContents(event.sender)
-    const options: OpenDialogOptions = { title: 'Abrir reel de Clip Studio', properties: ['openDirectory'] }
+    const options: OpenDialogOptions = { title: 'Abrir reel MTZ', properties: ['openDirectory'] }
     const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
     if (result.canceled || !result.filePaths[0]) return null
-    const converted = await readReelFolder(result.filePaths[0])
+    const converted = await readReelFolder(result.filePaths[0], previous)
     allowDocumentPaths(converted.doc)
     return converted
   })
@@ -880,6 +882,7 @@ export async function readProjectFile(
 
   }
 
+  await restoreReelOverlayPaths(parsed)
   allowDocumentPaths(parsed)
 
   projectPaths.add(path)
