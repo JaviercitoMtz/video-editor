@@ -1,6 +1,6 @@
 {
   "name": "video-editor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Free, open-source desktop video editor that AI agents can drive through a local HTTP API.",
   "main": "./out/main/index.js",
   "author": "MTZ Studios (https://mtzstudios.dev)",
