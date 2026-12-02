@@ -1,28 +1,31 @@
-# Security
+# Seguridad
 
-## What the agent API can do
+## Qué puede hacer la API para agentes
 
-While the editor is open it serves an HTTP API on `127.0.0.1:7899` (or the port
-in `VIDEO_EDITOR_AGENT_PORT`). The API exists so that a program on your own
-computer can edit your video. Keep these points in mind:
+Mientras el editor está abierto sirve una API HTTP en `127.0.0.1:7899` (o en el
+puerto de `VIDEO_EDITOR_AGENT_PORT`). La API existe para que un programa de tu
+propia computadora edite tu video. Ten en cuenta lo siguiente:
 
-- It listens on the loopback address only. Other computers on your network
-  cannot reach it.
-- It checks the `Host` header and rejects requests whose `Origin` is not local,
-  so a web page you visit cannot call it from your browser.
-- It has no password. Any program running under your user account can call it
-  while the editor is open.
-- A caller can import media from any path your account can read, and export or
-  save projects to any path your account can write. Export refuses to write
-  over one of the project's own source media files.
+- Escucha solo en la dirección local. Otros equipos de tu red no pueden
+  alcanzarla.
+- Comprueba la cabecera `Host` y rechaza las peticiones cuyo `Origin` no sea
+  local, así que una página web que visites no puede llamarla desde tu
+  navegador.
+- No tiene contraseña. Cualquier programa que corra con tu usuario puede
+  llamarla mientras el editor está abierto.
+- Quien la llama puede importar medios de cualquier ruta que tu usuario pueda
+  leer, y exportar o guardar proyectos en cualquier ruta donde pueda escribir.
+  La exportación se niega a escribir encima de un medio de origen del propio
+  proyecto.
 
-Only run agents and scripts you trust against the editor, as you would with any
-tool that can touch your files. Do not forward or expose the port to a network.
+Usa el editor solo con agentes y scripts en los que confíes, igual que con
+cualquier herramienta que pueda tocar tus archivos. No reenvíes ni expongas el
+puerto a una red.
 
-## Reporting a vulnerability
+## Cómo reportar una vulnerabilidad
 
-Please report security problems privately through **Security ▸ Report a
-vulnerability** on the GitHub repository, not in a public issue. Include the
-version or commit, the steps to reproduce and what an attacker gains. You will
-get a reply as soon as the report is read; this is a small project without a
-guaranteed response time.
+Reporta los problemas de seguridad en privado, desde **Security ▸ Report a
+vulnerability** en el repositorio de GitHub, y no en un issue público. Incluye
+la versión o el commit, los pasos para reproducirlo y qué consigue un atacante.
+Recibirás respuesta en cuanto se lea el reporte; es un proyecto pequeño, sin un
+plazo de respuesta garantizado. Puedes escribir en español o en inglés.

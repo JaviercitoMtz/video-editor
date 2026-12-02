@@ -1,51 +1,51 @@
-# Contributing
+# Cómo contribuir
 
-Thanks for wanting to improve Video Editor. Issues and pull requests are welcome
-in English or Spanish.
+Gracias por querer mejorar Video Editor. El idioma principal del proyecto es el
+español. Los issues y los pull requests también se aceptan en inglés.
 
-## Before you start
+## Antes de empezar
 
-- For a bug, open an issue with the steps, what you expected and what happened.
-  A saved project file (`.json`) that reproduces it helps a lot. Remove private
-  media paths first if you prefer.
-- For a new feature, open an issue before writing code so the approach can be
-  agreed first.
+- Si encontraste un fallo, abre un issue con los pasos, lo que esperabas y lo
+  que pasó. Un proyecto guardado (`.json`) que lo reproduzca ayuda mucho. Si
+  quieres, quita antes las rutas de tus medios.
+- Si quieres proponer una función nueva, abre un issue antes de escribir código
+  para acordar primero el enfoque.
 
-## Set up
+## Preparar el entorno
 
 ```bash
 npm install
 npm run dev
 ```
 
-Windows 10 or 11 and Node.js 22 or newer. The project is developed and tested
-on Windows only.
+Hace falta Windows 10 u 11 y Node.js 22 o más nuevo. El proyecto se desarrolla
+y se prueba solo en Windows.
 
-## Rules of the codebase
+## Reglas del código
 
-- Every edit is an immutable transform on `ProjectDocument`, in
-  `src/shared/document/ops.ts`, with unit tests next to it.
-- A new clip property has to land in both engines: the preview
-  (`src/renderer/src/player/PlaybackController.ts`) and the export
-  (`src/main/ffmpeg/compile.ts`), plus its panel in the interface.
-- Anything the interface can do should also be reachable through the agent API
-  (`src/main/agent/agent-api.ts` and `src/renderer/src/agent/bridge.ts`), and
-  documented in `AGENTS.md`.
-- Interface text is in Spanish and follows `docs/interfaz.md`. API messages and
-  code comments are in English.
+- Cada edición es una transformación inmutable de `ProjectDocument`, en
+  `src/shared/document/ops.ts`, con sus pruebas unitarias al lado.
+- Una propiedad nueva de un clip tiene que entrar en los dos motores: la vista
+  previa (`src/renderer/src/player/PlaybackController.ts`) y la exportación
+  (`src/main/ffmpeg/compile.ts`), además de su panel en la interfaz.
+- Todo lo que la interfaz puede hacer debe poder hacerse también desde la API
+  para agentes (`src/main/agent/agent-api.ts` y
+  `src/renderer/src/agent/bridge.ts`) y quedar documentado en `AGENTS.md`.
+- Los textos de la interfaz van en español y siguen `docs/interfaz.md`. Los
+  mensajes de la API, `AGENTS.md` y los comentarios del código van en inglés.
 
-## Before you open a pull request
+## Antes de abrir un pull request
 
 ```bash
 npm run typecheck
 npm test
-npm run test:electron   # for changes to the interface or the main process
+npm run test:electron   # si cambiaste la interfaz o el proceso principal
 ```
 
-All three must pass. Describe what you changed and how you tested it. Keep a
-pull request to one topic.
+Los tres tienen que pasar. Describe qué cambiaste y cómo lo probaste. Cada pull
+request trata un solo tema.
 
-## License
+## Licencia
 
-By contributing you agree that your contribution is released under the MIT
-License of this project.
+Al contribuir aceptas que tu aportación se publique con la licencia MIT de
+este proyecto.
