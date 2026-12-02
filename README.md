@@ -1,3 +1,5 @@
+<img src="docs/images/icon.png" alt="Icono de Video Editor" width="96">
+
 # Video Editor
 
 Un editor de video de escritorio, gratis y de código abierto, que los agentes de IA pueden manejar. Hecho por [MTZ Studios](https://mtzstudios.dev).

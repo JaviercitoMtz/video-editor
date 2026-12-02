@@ -1,3 +1,5 @@
+<img src="docs/images/icon.png" alt="Video Editor icon" width="96">
+
 # Video Editor
 
 A free, open-source desktop video editor that AI agents can drive. Made by [MTZ Studios](https://mtzstudios.dev).

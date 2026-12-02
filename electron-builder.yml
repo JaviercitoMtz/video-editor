@@ -25,6 +25,7 @@ extraResources:
     filter:
       - '*.png'
 win:
+  icon: build/icon.ico
   target:
     - nsis
   extraFiles:
@@ -33,5 +34,6 @@ win:
     - from: scripts/import-reel.cjs
       to: import-reel.cjs
 nsis:
+  artifactName: Video-Editor-Setup-${version}.${ext}
   oneClick: false
   allowToChangeInstallationDirectory: true
