@@ -20,6 +20,7 @@ module.exports = {
         tx3: '#8f99a7', // tertiary text, the lightest grey allowed (6.4:1 on bg1)
         acc: '#4cc2ff', // focus, selection, active tool
         pri: '#1f6fe5', // Export and the primary action of a dialog only
+        'pri-hover': '#1b63ce', // retain white text contrast on hover
         ia: '#c6a6ff', // everything the agent placed
         'ia-bg': '#33215a',
         ok: '#3ecf8e', // accepted

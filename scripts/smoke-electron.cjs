@@ -146,8 +146,23 @@ async function smoke(profile) {
     await page.waitForFunction(() => Number(document.querySelector('canvas')?.dataset.videoDecoders) > 0)
     result.pool = await page.locator('canvas').first().evaluate(c => ({ video: c.dataset.videoDecoders, audio: c.dataset.audioDecoders }))
     assert.ok(Number(result.pool.video) < 10)
-    result.accessibility = await page.evaluate(async () => (await axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'] } })).violations.map(v => ({ id: v.id, count: v.nodes.length })))
-    assert.deepEqual(result.accessibility, [])
+    // Loading the populated timeline re-enables Export. Its opacity can still
+    // be interpolating on the first frame that has a video decoder.
+    const waitForTransitions = () => page.waitForFunction(() => !document.getAnimations().some(animation =>
+      animation instanceof CSSTransition && (animation.pending || animation.playState === 'running')))
+    await waitForTransitions()
+    result.accessibility = await page.evaluate(async () => {
+      const { violations } = await axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa'] } })
+      return violations.map(({ id, nodes }) => ({ id, nodes: nodes.map(({ html, target, failureSummary, any }) =>
+        ({ html, target, failureSummary, checks: any.map(({ id, data }) => ({ id, data })) })) }))
+    })
+    assert.deepEqual(result.accessibility, [], JSON.stringify(result.accessibility, null, 2))
+    const exportButton = page.getByRole('button', { name: 'Exportar', exact: true })
+    await exportButton.hover()
+    await waitForTransitions()
+    const hover = await exportButton.evaluate(async node =>
+      (await axe.run(node, { runOnly: ['color-contrast'] })).violations.flatMap(v => v.nodes.map(n => n.failureSummary)))
+    assert.deepEqual(hover, [])
     assert.deepEqual(errors, [])
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(2))
     await page.getByRole('button', { name: 'Ampliar visor', exact: true }).click()

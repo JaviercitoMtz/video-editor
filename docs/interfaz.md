@@ -40,6 +40,7 @@ CSS en `src/renderer/src/index.css` (`var(--acc)`, `var(--bg1)`…). En clases:
 | `tx3` | #8f99a7 | Terciario. **El gris más claro permitido** (6.4:1 sobre bg1, 5.1:1 sobre bg3). |
 | `acc` | #4cc2ff | Foco, selección, herramienta o conmutador activo. |
 | `pri` | #1f6fe5 | **Solo** Exportar y la acción principal de un diálogo. |
+| `pri-hover` | #1b63ce | Fondo del botón primario al pasar el puntero. Conserva el texto blanco. |
 | `ia` / `ia-bg` | #c6a6ff / #33215a | Todo lo que puso el agente. |
 | `ok` | #3ecf8e | Aceptado, guardado. |
 | `warn` | #f5b13d | Retocado, cambios sin guardar. |

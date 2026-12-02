@@ -44,7 +44,7 @@ const SIZES: Record<ButtonSize, string> = {
 
 const VARIANTS: Record<ButtonVariant, { rest: string; hover: string }> = {
   normal: { rest: 'border-transparent bg-bg3 text-tx1', hover: 'hover:bg-bg4' },
-  primary: { rest: 'border-transparent bg-pri font-semibold text-white', hover: 'hover:brightness-110' },
+  primary: { rest: 'border-transparent bg-pri font-semibold text-white', hover: 'hover:bg-pri-hover' },
   danger: { rest: 'border-danger/30 bg-danger/12 text-danger', hover: 'hover:bg-danger/20' },
   ghost: { rest: 'border-transparent bg-transparent text-tx2', hover: 'hover:bg-bg3 hover:text-tx1' }
 }
