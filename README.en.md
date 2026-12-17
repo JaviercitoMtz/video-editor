@@ -4,7 +4,7 @@
 
 A free, open-source desktop video editor that AI agents can drive. Made by [MTZ Studios](https://mtzstudios.dev).
 
-[Leer en español](README.md)
+**[⬇ Download for Windows](https://github.com/JaviercitoMtz/video-editor/releases/latest)** · [How to install](#install) · [Leer en español](README.md)
 
 ![Review mode: every clip an agent placed waits for the owner to accept it](docs/images/review-mode.png)
 
@@ -60,7 +60,11 @@ curl -s -X POST http://127.0.0.1:7899/command -H "Content-Type: application/json
 
 ## Install
 
-Download the Windows installer from the [latest release](https://github.com/JaviercitoMtz/video-editor/releases/latest) and run it. The installer is not signed, so Windows SmartScreen shows a warning the first time: choose "More info" and then "Run anyway".
+1. Open the [latest release](https://github.com/JaviercitoMtz/video-editor/releases/latest) and, under **Assets**, download `Video-Editor-Setup-<version>.exe`. It runs on 64-bit Windows 10 and 11.
+2. Run it. The installer is not signed, so Windows SmartScreen shows a warning: choose "More info" and then "Run anyway".
+3. Choose whether to install for yourself or for all users, and the folder. When it finishes there is a shortcut on the desktop and in the Start menu.
+
+To update, download the new version and install it over the old one. Your projects and autosave are kept. The installer already includes FFmpeg, so there is nothing else to install.
 
 You can also build it from source:
 

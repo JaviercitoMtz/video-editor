@@ -4,7 +4,7 @@
 
 Un editor de video de escritorio, gratis y de código abierto, que los agentes de IA pueden manejar. Hecho por [MTZ Studios](https://mtzstudios.dev).
 
-[Read in English](README.en.md)
+**[⬇ Descargar para Windows](https://github.com/JaviercitoMtz/video-editor/releases/latest)** · [Cómo instalarlo](#instalación) · [Read in English](README.en.md)
 
 ![Modo Revisión: cada clip que puso un agente espera a que el dueño lo acepte](docs/images/review-mode.png)
 
@@ -60,7 +60,11 @@ curl -s -X POST http://127.0.0.1:7899/command -H "Content-Type: application/json
 
 ## Instalación
 
-Descarga el instalador de Windows de la [última versión](https://github.com/JaviercitoMtz/video-editor/releases/latest) y ábrelo. El instalador no está firmado, así que Windows SmartScreen muestra un aviso la primera vez: pulsa «Más información» y luego «Ejecutar de todas formas».
+1. Abre la [última versión](https://github.com/JaviercitoMtz/video-editor/releases/latest) y, en **Assets**, descarga `Video-Editor-Setup-<versión>.exe`. Funciona en Windows 10 y 11 de 64 bits.
+2. Ábrelo. El instalador no está firmado, así que Windows SmartScreen muestra un aviso: pulsa «Más información» y luego «Ejecutar de todas formas».
+3. Elige si lo instalas solo para ti o para todos los usuarios y la carpeta. Al terminar queda un acceso directo en el escritorio y en el menú Inicio.
+
+Para actualizar, descarga la versión nueva e instálala encima. Tus proyectos y el autoguardado se conservan. El instalador ya trae FFmpeg, así que no hay que instalar nada más.
 
 También puedes compilarlo desde el código:
 
