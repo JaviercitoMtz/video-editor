@@ -1,4 +1,5 @@
 import type { Track, TrackKind } from '@shared/types/document'
+import { isCaption } from '@shared/subtitles/files'
 
 export interface Lane {
   track: Track
@@ -19,7 +20,7 @@ const CODE_PREFIX: Record<TrackKind, string> = { video: 'V', audio: 'A', text: '
 
 /**
  * Name shown when the track has none of its own. A text track that only holds
- * transcription captions reads as «Subtítulos»; an audio track that holds the
+ * captions reads as «Subtítulos»; an audio track that holds the
  * audio linked to a video (detached on import) reads as «Voz». «Música» or
  * «Sonidos» only come from the owner naming the track. The rest use the kind,
  * with a number from the second track of that kind on.
@@ -29,7 +30,7 @@ export function fallbackTrackName(track: Track, indexInKind: number): string {
   if (
     track.kind === 'text' &&
     track.clips.length > 0 &&
-    track.clips.every((clip) => clip.source === 'transcription')
+    track.clips.every(isCaption)
   ) {
     return indexInKind === 0 ? 'Subtítulos' : `Subtítulos ${indexInKind + 1}`
   }

@@ -3,7 +3,8 @@
 // button and the agent API (`POST /auto-subtitles`), so an AI subtitles a
 // whole video in one call instead of writing text clip by clip.
 
-import type { ClipOrigin, TextClip, TextStyle, VideoClip } from '@shared/types/document'
+import type { ClipOrigin, TextClip, TextStyle } from '@shared/types/document'
+import { transcriptionSources } from '@shared/subtitles/transcription-sources'
 import { genId, clipSpeed } from '@shared/document/ops'
 import { projectDocumentIssue, textStyleIssue } from '@shared/document/validation'
 import { InputError, invalidField } from '@shared/document/validation-issue'
@@ -32,6 +33,7 @@ export interface TimelineSegment {
 }
 
 export interface TranscribeClipOptions {
+  sourceTrackId?: string // optional video or audio track to transcribe in isolation
   language?: string // ISO code ('es', 'en', …); default auto-detect
   model?: string // 'tiny' | 'base' | 'small' | 'large' or a full hub id
   device?: 'wasm' | 'webgpu' // default: webgpu for large models, wasm otherwise
@@ -66,20 +68,6 @@ function pcmBuckets(pcm: Float32Array, sampleRate = 16_000, bucketsPerSecond = 1
   return buckets
 }
 
-// Shorthand model names -> hub ids (multilingual variants). 'large' maps to
-// large-v3-turbo: near large-v3 quality at ~8x its speed, WebGPU-friendly.
-// The _timestamped export ships the alignment heads word-level timestamps
-// need — without them Whisper only yields long sentence chunks.
-function resolveModel(model?: string): string | undefined {
-  if (!model) return undefined
-  // The current Transformers.js runtime expects the newer ONNX layout. The
-  // onnx-community exports are maintained for Transformers.js and avoid the
-  // stale quantization metadata present in older Xenova snapshots.
-  if (/^(tiny|base|small|medium)$/.test(model)) return `onnx-community/whisper-${model}-ONNX`
-  if (/^large/.test(model)) return 'onnx-community/whisper-large-v3-turbo_timestamped'
-  return model
-}
-
 // Whisper (especially tiny/base) can get stuck looping one phrase over
 // silence or music. Keep the first of any run of identical texts.
 function dropLoops(segments: TimelineSegment[]): TimelineSegment[] {
@@ -92,7 +80,7 @@ function dropLoops(segments: TimelineSegment[]): TimelineSegment[] {
   return out
 }
 
-// Transcribe the given clip (or every clip on the first video track) and map
+// Transcribe a clip, a source track or the program angle and map
 // segment times into timeline time. Read-only — nothing is added to the doc.
 export async function transcribeClips(
   clipId?: string,
@@ -103,26 +91,13 @@ export async function transcribeClips(
   opts.signal?.throwIfAborted()
   const doc = useEditorStore.getState().doc
   const activeSequenceId = useEditorStore.getState().activeSequenceId
-  const videoTrack = doc.tracks.find((t) => t.kind === 'video')
-  if (!videoTrack) throw invalidField('transcribe.clipId', 'a clip ID on the main video track', clipId, 'No video track')
-  const sequenceClips = target
-    ? videoTrack.clips.filter((clip) => (clip.sequenceId ?? null) === target.sequenceId)
-    : activeSequenceId ? videoTrack.clips.filter((clip) => clip.sequenceId === activeSequenceId) : videoTrack.clips
-  const clips = (clipId
-    ? sequenceClips.filter((c) => c.id === clipId)
-    : [...sequenceClips]
-  ).sort((a, b) => a.start - b.start) as VideoClip[]
-  if (clips.length === 0) {
-    throw invalidField('transcribe.clipId', 'a clip ID on the main video track in the active sequence', clipId,
-      clipId ? `Clip not found on the main video track: ${clipId}` : 'No video clips')
-  }
-
+  const clips = transcriptionSources(doc, target ? target.sequenceId : activeSequenceId, clipId, opts.sourceTrackId)
   const out: TimelineSegment[] = []
   for (const clip of clips) {
     opts.signal?.throwIfAborted()
     const asset = doc.assets.find((a) => a.id === clip.assetId)
     if (!asset || asset.type === 'image' || asset.type === 'color' ||
-      (asset.type === 'video' && !asset.hasAudio) || clip.freezeFrame !== undefined) continue
+      (asset.type === 'video' && !asset.hasAudio) || ('freezeFrame' in clip && clip.freezeFrame !== undefined)) continue
     onStatus?.(`Extrayendo el audio (${asset.name ?? asset.path})…`)
     const bytes = await window.api.extractAudioPcm(asset.path, clip.inPoint, clip.outPoint)
     opts.signal?.throwIfAborted()
@@ -134,7 +109,7 @@ export async function transcribeClips(
       : detectSpeechRanges(pcmBuckets(pcm), { minSpeechDuration: 0.16, minSilenceDuration: 0.28, pad: 0.08 })
     const { segments, granularity } = await transcribeAudio(pcm, onStatus, {
       language: opts.language,
-      model: resolveModel(opts.model),
+      model: opts.model,
       device: opts.device,
       signal: opts.signal
     })
@@ -182,18 +157,25 @@ export async function transcribeClips(
     }
     opts.signal?.throwIfAborted()
     const speed = clipSpeed(clip)
+    const span = clip.outPoint - clip.inPoint
     for (let index = 0; index < captions.length; index++) {
       const s = captions[index]
+      // Whisper can return padded times for a short chunk. Keep both the
+      // caption and any word cut inside this shot, even at a camera change.
+      const start = Math.max(0, s.start)
+      const end = Math.min(span, Math.max(s.end, start + 0.5))
+      if (!(end > start)) continue
+      const words = s.words?.map(word => ({
+        start: clip.start + Math.max(start, word.start) / speed,
+        end: clip.start + Math.min(end, word.end) / speed,
+        text: word.text
+      }))
       out.push({
-        start: clip.start + s.start / speed,
-        end: clip.start + Math.max(s.end, s.start + 0.5) / speed,
+        start: clip.start + start / speed,
+        end: clip.start + end / speed,
         text: s.text,
         speaker: (opts.speakers ?? 1) > 1 ? `Speaker ${speakers[index] + 1}` : undefined,
-        words: s.words?.map((word) => ({
-          start: clip.start + word.start / speed,
-          end: clip.start + word.end / speed,
-          text: word.text
-        }))
+        words: words?.every(word => word.end > word.start) ? words : undefined
       })
     }
   }
@@ -201,7 +183,7 @@ export async function transcribeClips(
 }
 
 export interface AutoSubtitleOptions extends TranscribeClipOptions {
-  clipId?: string // default: every clip on the first video track
+  clipId?: string // default: program sources on the first populated video track
   preset?: string // TEXT_PRESETS id; default 'youtube-bold'
   style?: Partial<TextStyle> // final overrides (fontSize, y, color, …)
   replace?: boolean // default true: drop only unprotected transcription captions
@@ -215,6 +197,7 @@ export async function planAutoSubtitles(opts: AutoSubtitleOptions) {
   const target = opts.expectedTarget ?? getDocumentTarget()
   assertDocumentTarget(target)
   const segments = await transcribeClips(opts.clipId, opts.onStatus, {
+    sourceTrackId: opts.sourceTrackId,
     language: opts.language,
     model: opts.model,
     device: opts.device,

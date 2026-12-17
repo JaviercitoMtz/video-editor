@@ -18,7 +18,7 @@ npm install
 npm run dev
 ```
 
-Hace falta Windows 10 u 11 y Node.js 22 o más nuevo. El proyecto se desarrolla
+Hace falta Windows 10 u 11 y Node.js 22.12.0 o posterior. El proyecto se desarrolla
 y se prueba solo en Windows.
 
 ## Reglas del código

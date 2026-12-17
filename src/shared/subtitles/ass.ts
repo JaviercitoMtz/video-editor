@@ -1,4 +1,5 @@
 import type { TextClip, CanvasSpec, TextAlign, SubtitleWord, ProjectDocument } from '../types/document'
+import { motionIntervals, motionTags } from './ass-motion'
 import { displayText, resolveTextFont } from './text-style'
 
 // Builds an ASS subtitle document from text clips. Used by the export pipeline
@@ -97,7 +98,7 @@ function karaokeWords(clip: TextClip): SubtitleWord[] | undefined {
 
 const withoutWhitespace = (value: string): string => value.replace(/\s/g, '')
 
-function eventText(text: string, words: SubtitleWord[] | undefined): string {
+function eventText(text: string, words: SubtitleWord[] | undefined, elapsed = 0): string {
   if (!words) return escapeAssText(text)
   let cursor = 0
   // Match timings by the non-whitespace positions. Newlines can fall between
@@ -107,7 +108,9 @@ function eventText(text: string, words: SubtitleWord[] | undefined): string {
   let previousEnd = 0
   return words
     .map(word => {
-      const duration = Math.max(1, Math.round((Math.max(word.end, cursor + 0.01) - cursor) * 100))
+      const progress = Math.max(0, (elapsed - cursor) / Math.max(0.01, word.end - cursor))
+      const duration = elapsed >= word.end && elapsed > 0 ? 0
+        : Math.max(1, Math.round((Math.max(word.end, cursor + 0.01) - Math.max(elapsed, cursor)) * 100))
       cursor = Math.max(cursor, word.end)
       const start = positions[nextChar]
       nextChar += withoutWhitespace(word.text).length
@@ -115,12 +118,33 @@ function eventText(text: string, words: SubtitleWord[] | undefined): string {
       const separator = text.slice(previousEnd, start)
       const renderedWord = text.slice(start, end)
       previousEnd = end
+      // Carry the highlighted prefix across events instead of replaying
+      // completed words on every motion segment.
       const tag = `{\\kf${duration}}`
+      if (progress > 0 && progress < 1) {
+        const chars = Array.from(renderedWord)
+        const split = Math.floor(progress * chars.length)
+        return '{\\kf0}' + escapeAssText(separator + chars.slice(0, split).join('')) +
+          tag + escapeAssText(chars.slice(split).join(''))
+      }
       return /[\r\n]/.test(separator)
         ? escapeAssText(separator) + tag + escapeAssText(renderedWord)
         : tag + escapeAssText(separator + renderedWord)
     })
     .join('') + escapeAssText(text.slice(previousEnd))
+}
+
+function styleTags(c: TextClip, font: ReturnType<typeof resolveTextFont>): string[] {
+  const s = c.style
+  const tags: string[] = []
+  // The style row's Bold field is boolean even in libass. Numeric weights
+  // belong in the event override, using the explicitly selected static face.
+  if (s.legacyFontSize === undefined) tags.push(`\\b${Math.round(font.weight)}`)
+  if (!s.legacyShadow && !s.background) {
+    if (s.shadowOffsetX !== undefined) tags.push(`\\xshad${s.shadowOffsetX}`)
+    if (s.shadowOffsetY !== undefined) tags.push(`\\yshad${s.shadowOffsetY}`)
+  }
+  return tags
 }
 
 // Inline override: position (or slide movement) + fade + pop scaling, mirroring
@@ -138,14 +162,7 @@ function overrideBlock(c: TextClip, canvas: CanvasSpec, font: ReturnType<typeof 
   const animIn = c.animIn ?? 'none'
   const animOut = c.animOut ?? 'none'
 
-  const tags: string[] = []
-  // The style row's Bold field is boolean even in libass. Numeric weights
-  // belong in the event override, using the explicitly selected static face.
-  if (s.legacyFontSize === undefined) tags.push(`\\b${Math.round(font.weight)}`)
-  if (!s.legacyShadow && !s.background) {
-    if (s.shadowOffsetX !== undefined) tags.push(`\\xshad${s.shadowOffsetX}`)
-    if (s.shadowOffsetY !== undefined) tags.push(`\\yshad${s.shadowOffsetY}`)
-  }
+  const tags = styleTags(c, font)
 
   // Position — a \move while sliding, otherwise a fixed \pos.
   if (animIn === 'slide-up') {
@@ -219,14 +236,25 @@ export function buildAss(clips: TextClip[], canvas: CanvasSpec, wrap?: (clip: Te
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
   ]
   const events = subtitles.flatMap(({ clip, text, words, font }, i) => {
-    const dialogue = (offset: number, content: string) =>
-      `Dialogue: 0,${formatAssTime(clip.start)},${formatAssTime(clip.end)},c${i},,0,0,0,,${overrideBlock(clip, canvas, font, offset)}${content}`
-    if (clip.animIn !== 'reel-title' || !text.includes('\n') || words) return [dialogue(0, eventText(text, words))]
+    const intervals = clip.motionPath?.length ? motionIntervals(clip) : undefined
+    const dialogue = (offset: number, line: string) => {
+      if (!intervals) {
+        return [`Dialogue: 0,${formatAssTime(clip.start)},${formatAssTime(clip.end)},c${i},,0,0,0,,${overrideBlock(clip, canvas, font, offset)}${eventText(line, words)}`]
+      }
+      const tags = styleTags(clip, font).join('')
+      return intervals.map(interval => {
+        const start = formatAssTime(interval.start + 1e-8)
+        const end = formatAssTime(interval.end + 1e-8)
+        const motion = motionTags(clip, canvas, offset, interval)
+        return `Dialogue: 0,${start},${end},c${i},,0,0,0,,{${tags}${motion}}${eventText(line, words, interval.from)}`
+      })
+    }
+    if (clip.animIn !== 'reel-title' || !text.includes('\n') || words) return dialogue(0, text)
     // Libass's font-dependent line advance differs from CSS's em size. Center
     // each wrapped title line at the template's 1.02-em line spacing.
     const lines = text.split('\n')
-    return lines.map((line, index) => dialogue(
-      (index - (lines.length - 1) / 2) * clip.style.fontSize * 1.02, eventText(line, undefined)
+    return lines.flatMap((line, index) => dialogue(
+      (index - (lines.length - 1) / 2) * clip.style.fontSize * 1.02, line
     ))
   })
 

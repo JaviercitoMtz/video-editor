@@ -3,6 +3,7 @@ import type { Asset, EffectClip, ProjectDocument, TextClip, VideoClip } from '@s
 import { findClip, projectSequenceView } from '@shared/document/ops'
 import { sampleClipProps } from '@shared/document/keyframes'
 import { DEFAULT_CENSORSHIP_REGION, censorshipPixels } from '@shared/document/censorship'
+import { editRegion, regionAt } from '@shared/document/motion-path'
 import { visibleSubtitleLayers } from '@shared/subtitles/ass'
 import { clipFadeAlpha, textLayerLines, textLayerPose, videoLayerGeometry, visibleVideoLayers } from './program-layers'
 import { mergeTextStyle, requestedFontWeight } from '@shared/subtitles/text-style'
@@ -153,7 +154,11 @@ function censorshipItems(view: ProjectDocument, playhead: number): RegionItem[] 
     if (track.kind !== 'effect' || track.hidden) continue
     for (const clip of track.clips) {
       if (!clip.effect.region) continue
-      items.push({ clip, locked: !!track.locked, active: playhead >= clip.start && playhead < clip.end })
+      const active = playhead >= clip.start && playhead < clip.end
+      const pose = active && clip.effect.region.keyframes?.length
+        ? { ...clip, effect: { ...clip.effect, region: regionAt(clip.effect.region, playhead - clip.start) } }
+        : clip
+      items.push({ clip: pose, locked: !!track.locked, active })
     }
   }
   return items.sort((a, b) => a.clip.start - b.clip.start)
@@ -258,7 +263,7 @@ export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
       if (!id || !base || findClip(base, id)) return
       const clip = findClip(state.doc, id)?.clip as EffectClip | undefined
       const region = clip && 'effect' in clip ? clip.effect.region : undefined
-      if (!region || clip!.origin?.by === 'agent' || !isDefaultRegion(region)) return
+      if (!region || region.keyframes?.length || clip!.origin?.by === 'agent' || !isDefaultRegion(region)) return
       useRegionDraw.getState().start(id)
     })
   }, [])
@@ -321,6 +326,8 @@ export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
   ): void => {
     if (!beginPointer(e)) return
     const p = toNorm(e)
+    const state = useEditorStore.getState()
+    if (state.isPlaying) state.setPlaying(false)
     regionDrag.current = {
       mode,
       clipId: clip.id,
@@ -341,10 +348,13 @@ export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
   }
 
   const writeRegion = (clipId: string, next: NormRect): void => {
-    const found = findClip(useEditorStore.getState().doc, clipId)?.clip as EffectClip | undefined
+    const { doc, playhead } = useEditorStore.getState()
+    const found = findClip(doc, clipId)?.clip as EffectClip | undefined
     const region = found?.effect?.region
-    if (!found || !region || sameRect(region, next)) return
-    updateClip(clipId, { effect: { ...found.effect, region: { ...region, ...next } } })
+    if (!found || !region || playhead < found.start || playhead >= found.end) return
+    const t = playhead - found.start
+    if (sameRect(regionAt(region, t), next)) return
+    updateClip(clipId, { effect: { ...found.effect, region: editRegion(region, t, next, doc.canvas.fps) } })
   }
 
   // Route a video drag either into the static transform or — when the clip is
@@ -579,10 +589,14 @@ export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
         e.stopImmediatePropagation()
         const clip = s.selRegion.clip
         if (sameRect(clip.effect.region!, next)) return
-        useEditorStore.getState().updateClipCoalesced(
+        const state = useEditorStore.getState()
+        if (state.isPlaying) state.setPlaying(false)
+        const t = state.playhead - clip.start
+        if (t < 0 || state.playhead >= clip.end) return
+        state.updateClipCoalesced(
           clip.id,
-          { effect: { ...clip.effect, region: { ...clip.effect.region!, ...next } } },
-          'censorship.keyboard'
+          { effect: { ...clip.effect, region: editRegion(clip.effect.region!, t, next, state.doc.canvas.fps) } },
+          clip.effect.region?.keyframes?.length ? `censorship.keyboard.${t}` : 'censorship.keyboard'
         )
         setAnnouncement(regionLabel(next))
         return
@@ -715,7 +729,7 @@ export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
         <div
           key={item.clip.id}
           aria-hidden="true"
-          style={regionView(item.clip.effect.region!)}
+          style={{ ...regionView(item.clip.effect.region!), borderRadius: item.clip.effect.region?.shape === 'ellipse' ? '50%' : undefined }}
           className="pointer-events-none absolute border border-dashed border-tx1/60 shadow-[0_0_0_1px_rgba(0,0,0,0.45)]"
         />
       ))}
@@ -731,6 +745,7 @@ export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
           tabIndex={regionEditable && !drawing ? 0 : undefined}
           style={{
             ...selView,
+            borderRadius: selRect?.shape === 'ellipse' ? '50%' : undefined,
             cursor: selRegion.locked ? 'not-allowed' : drawing ? 'crosshair' : 'move'
           }}
           className={cx(

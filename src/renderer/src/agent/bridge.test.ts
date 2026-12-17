@@ -4,6 +4,8 @@ import { isProjectDocument } from '@shared/document/validation'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { handleAgentAction } from './bridge'
 import { requestedFontWeight } from '@shared/subtitles/text-style'
+import { TITLE_TEMPLATES, titleTemplateFields } from '@shared/subtitles/title-templates'
+import { TEXT_PRESETS } from '@shared/subtitles/text-presets'
 
 beforeEach(() => {
   useEditorStore.getState().setDoc(createProject({ name: 'Before', width: 1920, height: 1080, fps: 30 }))
@@ -16,6 +18,171 @@ describe('agent command transactions', () => {
       doc: ReturnType<typeof createProject>
       commandResults: Array<{ applied: boolean; clipId?: string; trackId?: string; start?: number; reason?: string }>
     }
+
+  it('cuts words by inclusive index, cleans up captions, previews and undoes in one step', async () => {
+    const words = ['Mi', 'pues', 'idea'].map((text, i) => ({ text, start: i, end: i + 1 }))
+    await apply({ op: 'addColor', at: 0, duration: 5, color: '#334455' },
+      { op: 'addText', text: 'Mi pues idea', source: 'transcription', at: 1, duration: 3, words })
+    const before = useEditorStore.getState()
+    const cut = { op: 'cutTranscript', anchor: 1 }
+    const preview = await handleAgentAction('preview', { commands: [cut] })
+    expect(preview).toMatchObject({ duration: 4, commandResults: [{ applied: true, range: { start: 2, end: 3 } }] })
+    expect(useEditorStore.getState()).toBe(before)
+    for (const [range, reason] of [
+      [{ start: 2.1, end: 3 }, 'partial_word'],
+      [{ start: 0, end: 5 }, 'empty_sequence'],
+      [{ start: 6, end: 7 }, 'outside_media']
+    ] as const) {
+      await expect(apply({ op: 'setProjectName', name: 'Rollback' }, { op: 'cutTranscript', range }))
+        .rejects.toMatchObject({ details: {
+          index: 1, reason, commandResults: [{ reason: 'rolled_back' }, { applied: false, reason }]
+        } })
+      expect(useEditorStore.getState()).toBe(before)
+    }
+    for (const invalid of [{ anchor: -1 }, { anchor: 1.3 }, { focus: 3 }, { focus: '1' },
+        { range: { start: 2, end: 3 } }, { anchor: undefined, range: { start: 3, end: 2 } }]) {
+      await expect(apply({ op: 'setProjectName', name: 'Rollback' }, { ...cut, ...invalid }))
+        .rejects.toMatchObject({ details: { index: 1 } })
+      expect(useEditorStore.getState()).toBe(before)
+    }
+    const { doc } = await apply(cut, { op: 'setProjectName', name: 'Interview' })
+    expect(doc.tracks.find(t => t.kind === 'text')!.clips.map(c => c.text)).toEqual(['Mi', 'idea'])
+    expect(useEditorStore.getState().past.length).toBe(before.past.length + 1)
+    useEditorStore.getState().undo()
+    expect(useEditorStore.getState().doc).toEqual(before.doc)
+  })
+
+  it('creates and cuts a multicam group in one batch and rolls back invalid cuts', async () => {
+    const doc = createProject({ name: 'Angles', width: 320, height: 180 })
+    for (const id of ['A', 'B']) {
+      doc.assets.push({ id, type: 'video', path: 'C:/video/' + id + '.mp4', duration: 5 })
+      doc.tracks.push({ kind: 'video', id: 'track-' + id, clips: [{ id, start: 0, assetId: id, inPoint: 0, outPoint: 5 }] })
+    }
+    useEditorStore.getState().setDoc(doc)
+    const before = useEditorStore.getState()
+    const create = { op: 'createMulticam', clipIds: ['B', 'A'], offsets: { B: 0.25 } }
+    const cut = { op: 'cutMulticam', clipId: 'B', at: 1.5, angle: 2 }
+    const preview = await handleAgentAction('preview', { commands: [create, cut] })
+    expect(preview).toMatchObject({ commandResults: [
+      { groupId: expect.any(String), cameras: [{ angle: 1, clipId: 'A' }, { angle: 2, clipId: 'B' }], range: { start: 0, end: 4.75 } },
+      { applied: true, createdClips: [{ start: 1.5 }, { start: 1.5 }] }
+    ] })
+    expect(useEditorStore.getState()).toBe(before)
+    for (const invalid of [{ angle: 1 }, { angle: 0 }, { angle: 3 }, { groupId: 'other' }, { clipId: 'other' }, { at: 5 }]) {
+      await expect(apply(create, { ...cut, ...invalid })).rejects.toMatchObject({ details: { index: 1 } })
+      expect(useEditorStore.getState()).toBe(before)
+    }
+    const done = await apply(create, cut)
+    const cameras = done.doc.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips)
+    expect(cameras.map(c => c.multicam?.active)).toEqual([true, false, false, true])
+    expect(cameras.at(-1)?.inPoint).toBeCloseTo(1.75)
+    expect(useEditorStore.getState().past).toHaveLength(1)
+    const groupId = cameras[0].multicam?.groupId
+    expect(await apply({ op: 'cutMulticam', groupId, at: 3, angle: 1 })).toMatchObject({ commandResults: [{ applied: true, groupId }] })
+    useEditorStore.getState().undo()
+    useEditorStore.getState().undo()
+    expect(useEditorStore.getState().doc).toEqual(before.doc)
+  })
+
+  it('validates editable title paths and elliptical region keyframes including patches', async () => {
+    const rect = { x: 0.2, y: 0.1, width: 0.25, height: 0.3 }
+    const region = { ...rect, shape: 'ellipse', mode: 'pixelate', keyframes: [{ ...rect, t: 0 }, { ...rect, t: 1, x: 0.7 }] }
+    const motionPath = [{ t: 0, dx: -0.1, dy: 0 }, { t: 1, dx: 0.1, dy: -0.25 }]
+    const { commandResults: [text, mask], doc } = await apply(
+      { op: 'addText', text: 'Equipo', at: 0, duration: 2, motionPath },
+      { op: 'addEffect', type: 'blur', at: 0, duration: 2, region })
+    expect(doc.tracks.find(t => t.kind === 'text')!.clips[0].motionPath).toEqual(motionPath)
+    expect(doc.tracks.find(t => t.kind === 'effect')!.clips[0].effect.region).toEqual(region)
+    for (const bad of [{ motionPath: [...motionPath].reverse() }, { motionPath: [{ t: 0, dx: -2, dy: 0 }] }]) {
+      await expect(apply({ op: 'update', clipId: text.clipId, patch: bad })).rejects.toMatchObject({ details: { index: 0 } })
+    }
+    await expect(apply({ op: 'update', clipId: mask.clipId, patch: { effect: { region: {
+      keyframes: [{ ...rect, t: 0, x: 0.9 }]
+    } } } })).rejects.toMatchObject({ details: { index: 0 } })
+    const cleared = await apply({ op: 'update', clipId: text.clipId, patch: { motionPath: null } })
+    expect(cleared.doc.tracks.find(t => t.kind === 'text')!.clips[0].motionPath).toBeUndefined()
+  })
+
+  it('previews and pastes chosen attributes to multiple clips in one undo step', async () => {
+    const { commandResults } = await apply(
+      { op: 'addText', template: 'chapter', text: 'Fuente', at: 0 },
+      { op: 'addText', text: 'Uno', at: 3, duration: 1, animIn: 'pop', source: 'subtitle' },
+      { op: 'addText', text: 'Dos', at: 6, duration: 4, animIn: 'typewriter' }
+    )
+    const [sourceClipId, ...clipIds] = commandResults.map(r => r.clipId!)
+    const paste = { op: 'pasteAttributes', sourceClipId, clipIds, groups: ['style'] }
+    const before = useEditorStore.getState()
+    const expected = { commandResults: [{ applied: true, updatedClipIds: clipIds }] }
+    expect(await handleAgentAction('preview', { commands: [paste] })).toMatchObject(expected)
+    expect(useEditorStore.getState()).toBe(before)
+    const done = await apply(paste)
+    expect(done).toMatchObject(expected)
+    const [source, ...targets] = done.doc.tracks.find(t => t.kind === 'text')!.clips
+    expect(targets).toMatchObject([
+      { text: 'Uno', start: 3, end: 4, source: 'subtitle', animIn: 'pop', style: source.style },
+      { text: 'Dos', start: 6, end: 10, animIn: 'typewriter', style: source.style }
+    ])
+    expect(targets.every(clip => !clip.origin?.touchedByUser)).toBe(true)
+    expect(await apply(paste)).toMatchObject({ commandResults: [{ reason: 'unchanged', updatedClipIds: [] }] })
+    expect(useEditorStore.getState().past).toHaveLength(before.past.length + 1)
+    useEditorStore.getState().undo()
+    expect(useEditorStore.getState().doc).toEqual(before.doc)
+  })
+
+  it('rejects incomplete or incompatible attribute selections and rolls back earlier commands', async () => {
+    const { commandResults } = await apply(
+      { op: 'addText', template: 'chapter', text: 'Fuente', at: 0 },
+      { op: 'addText', text: 'Uno', at: 3 }
+    )
+    const [sourceClipId, id] = commandResults.map(r => r.clipId!)
+    const paste = { op: 'pasteAttributes', sourceClipId, clipIds: [id], groups: ['style'] }
+    const before = useEditorStore.getState()
+    for (const patch of [
+      { sourceClipId: 'missing' }, { clipIds: [id, 'missing'] }, { clipIds: [id, id] },
+      { clipIds: [sourceClipId] }, { groups: ['color'] }, { groups: [] }, { groups: 'animation' }
+    ]) {
+      await expect(apply({ op: 'setProjectName', name: 'Rollback' }, { ...paste, ...patch }))
+        .rejects.toMatchObject({ details: { index: 1 } })
+      expect(useEditorStore.getState()).toBe(before)
+    }
+  })
+
+  it('imports captions as one undoable track with preview, placement and provenance', async () => {
+    const before = useEditorStore.getState()
+    const command = {
+      op: 'importSubtitles', format: 'vtt', at: 3, preset: 'mtz-reel',
+      content: 'WEBVTT\n\n00:00.125 --> 00:01.300\nEspaña 🎬\n\n00:03.000 --> 00:04.000\nSegunda'
+    }
+    const batch = { commands: [command], origin: { batch: 'interview' } }
+    const preview = await handleAgentAction('preview', batch)
+    expect(preview).toMatchObject({ commandResults: [{ applied: true, start: 3.125, createdClips: [{ start: 3.125 }, { start: 6 }] }] })
+    expect(useEditorStore.getState()).toBe(before)
+    const result = await handleAgentAction('apply', batch)
+    const state = useEditorStore.getState()
+    const track = state.doc.tracks.filter(t => t.kind === 'text').at(-1)!
+    expect(result).toMatchObject({ commandResults: [{ applied: true, trackId: track.id }] })
+    expect(isProjectDocument(state.doc)).toBe(true)
+    expect(track.clips).toMatchObject([
+      { text: 'España 🎬', start: 3.125, end: 4.3, source: 'subtitle', style: { fontWeight: 900 }, origin: { by: 'agent', batch: 'interview' } },
+      { text: 'Segunda', start: 6, end: 7, source: 'subtitle', origin: { by: 'agent', batch: 'interview' } }
+    ])
+    expect(state.past.length).toBe(before.past.length + 1)
+    state.undo()
+    expect(useEditorStore.getState().doc.tracks).toEqual(before.doc.tracks)
+    state.redo()
+    expect(useEditorStore.getState().doc.tracks).toEqual(state.doc.tracks)
+  })
+
+  it('rolls back an invalid subtitle import and redacts file contents', async () => {
+    const before = useEditorStore.getState()
+    const command = { op: 'importSubtitles', format: 'srt', content: '1\n00:00:00,000 --> 00:00:01,000\nOne' }
+    for (const [field, value] of [['format', 'ass'], ['at', -1], ['preset', 'missing'], ['content', 'private caption']]) {
+      const failed = apply({ op: 'setProjectName', name: 'Rollback' }, { ...command, [field]: value })
+      await expect(failed).rejects.toMatchObject({ details: { index: 1, field: 'importSubtitles.' + field } })
+      await expect(failed).rejects.not.toThrow(/private caption/)
+      expect(useEditorStore.getState()).toBe(before)
+    }
+  })
 
   it('merges a partial style and rejects incomplete text styles on load', async () => {
     const { doc } = await apply({ op: 'addText', text: 'Safe', at: 0 })
@@ -59,6 +226,18 @@ describe('agent command transactions', () => {
     expect(useEditorStore.getState().doc.id).toBe(opened.doc.id)
   })
 
+  it('protects a command dispatched before the editor reloaded even when local counters match', async () => {
+    const before = useEditorStore.getState()
+    const { target } = await handleAgentAction('getDoc', {}) as { target: object }
+    for (const action of ['apply', 'preview']) {
+      await expect(handleAgentAction(action, {
+        expectedTarget: { ...target, rendererSession: 'old-renderer' },
+        commands: [{ op: 'setProjectName', name: 'Stale' }]
+      })).rejects.toMatchObject({ code: 'revision_conflict' })
+      expect(useEditorStore.getState()).toBe(before)
+    }
+  })
+
   it('fails the entire batch when a locked track prevents text creation', async () => {
     const store = useEditorStore.getState()
     store.updateTrackState(store.doc.tracks.find(t => t.kind === 'text')!.id, { locked: true })
@@ -68,6 +247,100 @@ describe('agent command transactions', () => {
       { op: 'addText', text: 'Blocked', at: 0 }
     )).rejects.toThrow(/locked/i)
     expect(useEditorStore.getState()).toBe(before)
+  })
+
+  it('places text on the first editable track or exactly the explicit text track', async () => {
+    const { doc } = await apply({ op: 'addTrack', kind: 'text' }, { op: 'addTrack', kind: 'text' })
+    const [locked, first, second] = doc.tracks.filter(t => t.kind === 'text')
+    useEditorStore.getState().updateTrackState(locked.id, { locked: true })
+    const title = { op: 'addText', at: 1, text: 'Title' }
+    const added = await apply(title, { ...title, trackId: second.id })
+    expect(added.commandResults.map(r => r.trackId)).toEqual([first.id, second.id])
+    const before = useEditorStore.getState()
+    for (const trackId of [locked.id, doc.tracks.find(t => t.kind === 'video')!.id, 'missing', '', null, 42]) {
+      await expect(apply({ ...title, trackId })).rejects.toMatchObject({ details: { index: 0, field: 'addText.trackId' } })
+      expect(useEditorStore.getState()).toBe(before)
+    }
+  })
+
+  it('uses actual template and preset fields before explicit style, animation and karaoke overrides', async () => {
+    const title = { op: 'addText', at: 2, text: 'España' }
+    const added = await apply({
+      ...title, template: 'lower-third', preset: 'yellow-highlight', style: { color: '#123456' },
+      animIn: 'none', animInDuration: 0, animOut: 'pop', animOutDuration: 0.6, karaoke: true,
+      words: [{ text: title.text, start: 0, end: 1 }]
+    }, { ...title, at: 5, preset: 'clip-studio', karaoke: false })
+    const [clip, legacy] = added.doc.tracks.find(t => t.kind === 'text')!.clips
+    expect(clip).toMatchObject({
+      text: title.text, style: { align: 'left', background: '#FFEC3D', color: '#123456' },
+      animIn: 'none', animInDuration: 0, animOut: 'pop', animOutDuration: 0.6, karaoke: true
+    })
+    expect(legacy).toMatchObject({ style: { fontWeight: 900, uppercase: true }, karaoke: false })
+    for (const template of TITLE_TEMPLATES) {
+      const fields = titleTemplateFields(template.id, added.doc.canvas)
+      expect(fields).toBeDefined()
+      for (const preset of TEXT_PRESETS) {
+        const preview = await handleAgentAction('preview', {
+          commands: [{ ...title, at: 10, template: template.id, preset: preset.id }]
+        }) as { doc: typeof added.doc }
+        expect(preview.doc.tracks.find(t => t.kind === 'text')!.clips.at(-1)).toMatchObject({
+          ...fields, style: preset.apply(fields!.style)
+        })
+      }
+    }
+  })
+
+  it('rejects malformed text at the creating command and rolls back prior edits in apply and preview', async () => {
+    const before = useEditorStore.getState()
+    const invalid: Array<[object, string]> = [
+      [{ animIn: 'unknown' }, 'animIn'], [{ animIn: '' }, 'animIn'], [{ animOut: null }, 'animOut'],
+      [{ source: null }, 'source'], [{ karaoke: 'false' }, 'karaoke'], [{ animInDuration: -1 }, 'animInDuration'],
+      [{ animOutDuration: null }, 'animOutDuration'], [{ template: 'missing' }, 'template'], [{ preset: 'missing' }, 'preset'],
+      [{ words: [{ text: 'word', start: 1, end: 1 }] }, 'words[0].end'], [{ words: 'word' }, 'words']
+    ]
+    for (const action of ['apply', 'preview']) {
+      for (const [patch, field] of invalid) {
+        await expect(handleAgentAction(action, { commands: [
+          { op: 'setProjectName', name: 'Rolled back' },
+          { op: 'addText', text: 'Bad', at: 1, ...patch },
+          { op: 'setProjectName', name: 'Not run' }
+        ] })).rejects.toMatchObject({ details: {
+          index: 1, op: 'addText', field: `addText.${field}`,
+          commandResults: [{ reason: 'rolled_back' }, { applied: false }, { reason: 'not_run' }]
+        } })
+        expect(useEditorStore.getState()).toBe(before)
+      }
+    }
+  })
+
+  it('requires boolean ripple and leaves later clips in place for false', async () => {
+    const added = await apply({ op: 'addText', text: 'First', at: 0 }, { op: 'addText', text: 'Second', at: 4 })
+    const clipId = added.commandResults[0].clipId
+    const before = useEditorStore.getState()
+    for (const ripple of ['false', 0, null]) {
+      await expect(apply({ op: 'remove', clipId, ripple })).rejects.toMatchObject({ details: { index: 0, field: 'remove.ripple' } })
+      expect(useEditorStore.getState()).toBe(before)
+    }
+    const removed = await apply({ op: 'remove', clipId, ripple: false })
+    expect(removed.doc.tracks.find(t => t.kind === 'text')!.clips[0].start).toBe(4)
+  })
+
+  it('creates intensity keyframes and rejects invalid points or nonempty regional curves at their own index', async () => {
+    const intensityKeyframes = [{ t: 0, value: 0 }, { t: 1.5, value: 1 }]
+    const effect = { op: 'addEffect', type: 'blur', intensityKeyframes }
+    const region = { mode: 'blur', x: 0.1, y: 0.1, width: 0.2, height: 0.2 }
+    const added = await apply(effect, { ...effect, region, intensityKeyframes: [] })
+    expect(added.doc.tracks.find(t => t.kind === 'effect')!.clips[0].effect.intensityKeyframes).toEqual(intensityKeyframes)
+    const before = useEditorStore.getState()
+    const invalid: Array<[object, string]> = [
+      [{ region }, ''], [{ intensityKeyframes: null }, ''], [{ intensityKeyframes: [{ t: -1, value: 0 }] }, '[0].t'],
+      [{ intensityKeyframes: [{ t: 0, value: 1.1 }] }, '[0].value']
+    ]
+    for (const [patch, suffix] of invalid) {
+      await expect(apply({ ...effect, ...patch }, { op: 'setProjectName', name: 'Wrong' }))
+        .rejects.toMatchObject({ details: { index: 0, op: 'addEffect', field: 'addEffect.intensityKeyframes' + suffix } })
+      expect(useEditorStore.getState()).toBe(before)
+    }
   })
 
   it('reports actual media placement and rejects unknown fields and zero scale', async () => {

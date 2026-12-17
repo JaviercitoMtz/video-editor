@@ -439,7 +439,7 @@ async function subtitleChecks({ page, api, app, command, load, read, openPanel, 
         assert.equal(await calls(), 1)
       }
       await release()
-      await status('Se conservaron 2 subtítulos que ya habías aceptado o retocado').waitFor()
+      await status('Se conservaron 2 subtítulos fijos, bloqueados, aceptados o retocados.').waitFor()
       assert.equal(await generate().getAttribute('aria-busy'), 'false')
       assert.equal(await calls(), 1)
       assert.deepEqual(await page.evaluate(() => globalThis.auditCWhisper.requests.filter(language => language === 'fr')), ['fr'])

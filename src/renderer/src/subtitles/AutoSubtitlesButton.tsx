@@ -99,7 +99,7 @@ export function AutoSubtitlesCard({ hasCaptions }: { hasCaptions: boolean }) {
         </Popover>
       </div>
       <p id={helpId} className="mt-2 text-label text-tx2">
-        Se hace en tu equipo. Conserva los textos manuales y los subtítulos que ya aceptaste o retocaste.
+        Transcribe en tu equipo. Conserva textos manuales y subtítulos fijos, bloqueados, aceptados o retocados.
       </p>
       {status && (
         <p role="status" aria-live="polite" className={failed ? 'mt-1 break-words text-label text-danger' : 'mt-1 break-words text-label text-acc'}>

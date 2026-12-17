@@ -3,7 +3,7 @@ import ffprobeStatic from 'ffprobe-static'
 
 // When the app is packaged into app.asar the bundled native binaries can't be
 // spawned from inside the archive; electron-builder unpacks them to
-// app.asar.unpacked (see asarUnpack in electron-builder.yml). Rewrite the path
+// app.asar.unpacked (see asar.unpack in electron-builder.yml). Rewrite the path
 // so child_process targets the real file on disk. This is a no-op in dev and in
 // tests, where the path has no `app.asar` segment.
 function unpacked(p: string): string {

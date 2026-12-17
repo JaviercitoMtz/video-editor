@@ -1,4 +1,4 @@
-import { mergeTimeRanges, projectDuration, type TimeRange } from '../document/ops'
+import { mergeTimeRanges, projectDuration, projectSequenceView, rangesKeepMaterial, type TimeRange } from '../document/ops'
 import type { ProjectDocument } from '../types/document'
 import type { MacroCommand } from './macros'
 
@@ -72,6 +72,8 @@ export interface EditVariant {
 
 export interface EditPlan {
   version: 1
+  /** Legacy plans were always built against the whole project. */
+  sequenceId?: string | null
   sourceDuration: number
   sourceRange: TimeRange
   mode: EditMode
@@ -134,12 +136,13 @@ function normalizeCandidates(candidates: MomentCandidate[], source: TimeRange): 
   const normalized: NormalizedCandidate[] = []
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index]
+    if (!candidate || !Number.isFinite(candidate.range?.start) || !Number.isFinite(candidate.range?.end)) continue
     const start = clamp(finite(candidate.range?.start, source.start), source.start, source.end)
     const end = clamp(finite(candidate.range?.end, start), start, source.end)
     if (end - start <= EPSILON) continue
     const score = clamp(finite(candidate.score, 0), 0, 1)
     const confidence = clamp(finite(candidate.confidence ?? score, score), 0, 1)
-    const reasons = (candidate.reasons ?? []).map(cleanText).filter(Boolean)
+    const reasons = Array.isArray(candidate.reasons) ? candidate.reasons.map(cleanText).filter(Boolean) : []
     normalized.push({
       index,
       start: round(start),
@@ -299,7 +302,7 @@ function targetForVariant(
   return round(Math.min(sourceDuration, base * STRATEGIES[id].targetMultiplier))
 }
 
-function variantRationale(id: EditVariantId, mode: EditMode, aspectRatio: EditAspectRatio): string[] {
+function variantRationale(id: EditVariantId, mode: EditMode, aspectRatio: EditAspectRatio | null): string[] {
   const strategy = id === 'fast'
     ? 'Prioriza los momentos de mayor puntuación y cortes más frecuentes.'
     : id === 'balanced'
@@ -308,17 +311,20 @@ function variantRationale(id: EditVariantId, mode: EditMode, aspectRatio: EditAs
   return [
     strategy,
     mode === 'tiktok' ? 'Optimizada para retención en formato corto.' : 'Optimizada para continuidad en formato largo.',
-    aspectRatio === '9:16' ? 'Recomienda encuadre vertical 9:16.' : 'Conserva presentación horizontal 16:9.'
+    !aspectRatio ? 'Conserva el lienzo del proyecto para esta secuencia.' :
+      aspectRatio === '9:16' ? 'Recomienda encuadre vertical 9:16.' : 'Conserva presentación horizontal 16:9.'
   ]
 }
 
 function makeVariant(
   id: EditVariantId,
+  doc: ProjectDocument,
   docDuration: number,
   source: TimeRange,
   candidates: NormalizedCandidate[],
   options: EditPlannerOptions,
-  aspectRatio: EditAspectRatio
+  aspectRatio: EditAspectRatio,
+  preserveCanvas: boolean
 ): EditVariant {
   const strategy = STRATEGIES[id]
   const targetDuration = targetForVariant(id, duration(source), options)
@@ -327,17 +333,21 @@ function makeVariant(
   const maxSegment = Math.max(0.1, requestedMax * strategy.segmentMultiplier)
   const minSegment = Math.max(0, finite(options.minSegmentDuration ?? (options.mode === 'tiktok' ? 0.6 : 1.5), 0.6))
   const eligible = candidates.filter((candidate) => duration(candidate) >= minSegment)
-  const selected = chooseMoments(eligible, source, targetDuration, maxSegment, strategy)
-  const keptRanges = mergeTimeRanges(selected).map((range) => ({ start: round(range.start), end: round(range.end) }))
-  const removeRanges = complementRanges(keptRanges, source)
+  const chosen = chooseMoments(eligible, source, targetDuration, maxSegment, strategy)
+  const ranges = mergeTimeRanges(chosen).map((range) => ({ start: round(range.start), end: round(range.end) }))
+  const usable = rangesKeepMaterial(doc, ranges)
+  const selected = usable ? chosen : []
+  const keptRanges = usable ? ranges : []
+  const removeRanges = usable ? complementRanges(keptRanges, source) : []
   const estimatedDuration = round(docDuration - sumDuration(removeRanges))
   const keptDuration = sumDuration(keptRanges)
   const hookMax = Math.max(0.1, finite(options.hookMaxDuration ?? (options.mode === 'tiktok' ? 3 : 8), 3))
   const hookRange = hookFromMoments(selected, hookMax)
   const warnings: string[] = []
   if (!eligible.length) warnings.push('No hay candidatos válidos con la duración mínima solicitada.')
+  else if (!usable) warnings.push('Los momentos elegidos no conservan material. Prueba con otro tramo.')
   if (keptDuration + EPSILON < targetDuration) warnings.push('Los candidatos disponibles no alcanzan la duración objetivo.')
-  if (aspectRatio === '9:16' && docDuration > 0 && docDuration === duration(source) && docDuration > 180 && options.mode === 'tiktok') {
+  if (!preserveCanvas && aspectRatio === '9:16' && docDuration > 0 && docDuration === duration(source) && docDuration > 180 && options.mode === 'tiktok') {
     warnings.push('Conviene validar el seguimiento del sujeto antes de aplicar el recorte vertical.')
   }
   const commands: MacroCommand[] = removeRanges.length ? [{ op: 'removeTimeRanges', ranges: removeRanges }] : []
@@ -353,7 +363,7 @@ function makeVariant(
     hookRange,
     targetDuration,
     estimatedDuration,
-    rationale: variantRationale(id, options.mode, aspectRatio),
+    rationale: variantRationale(id, options.mode, preserveCanvas ? null : aspectRatio),
     confidence: round(meanConfidence * 0.75 + coverageConfidence * 0.25),
     warnings,
     pacing: pacingStats(keptRanges, selected, source),
@@ -361,7 +371,8 @@ function makeVariant(
     metadata: {
       mode: options.mode,
       aspectRatio,
-      canvas: aspectRatio === '9:16' ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 },
+      canvas: preserveCanvas ? { width: doc.canvas.width, height: doc.canvas.height } :
+        aspectRatio === '9:16' ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 },
       sourceRange: { ...source },
       hookPlan: hookRange ? { range: { ...hookRange }, maxDuration: round(hookMax), strategy: 'preview-only' } : null
     }
@@ -374,10 +385,12 @@ function makeVariant(
  * duplication and reframing remain explicit plan metadata for preview/review.
  */
 export function planEditVariants(
-  doc: ProjectDocument,
+  project: ProjectDocument,
   candidates: MomentCandidate[],
-  options: EditPlannerOptions
+  options: EditPlannerOptions,
+  sequenceId: string | null = null
 ): EditPlan {
+  const doc = projectSequenceView(project, sequenceId)
   const docDuration = Math.max(0, projectDuration(doc))
   const sourceRange = normalizedSourceRange(docDuration, options.sourceRange)
   const aspectRatio: EditAspectRatio = options.aspectRatio ?? (options.mode === 'tiktok' ? '9:16' : '16:9')
@@ -387,12 +400,13 @@ export function planEditVariants(
   if (!normalized.length && duration(sourceRange) > EPSILON) warnings.push('No se recibieron candidatos válidos para planificar la edición.')
   return {
     version: 1,
+    sequenceId,
     sourceDuration: round(docDuration),
     sourceRange,
     mode: options.mode,
     aspectRatio,
     variants: (['fast', 'balanced', 'narrative'] as const).map((id) =>
-      makeVariant(id, docDuration, sourceRange, normalized, options, aspectRatio)
+      makeVariant(id, doc, docDuration, sourceRange, normalized, options, aspectRatio, !!sequenceId)
     ),
     warnings
   }

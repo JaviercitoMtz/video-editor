@@ -1,4 +1,11 @@
-import { isRecord, projectDocumentIssue, rectangleIssue, textStyleIssue } from '@shared/document/validation'
+import { clipIssue, isRecord, projectDocumentIssue, rectangleIssue } from '@shared/document/validation'
+import type { AgentCommand } from '@shared/agent/commands'
+import { findTextPreset } from '@shared/subtitles/text-presets'
+import { titleTemplateFields } from '@shared/subtitles/title-templates'
+import { fileSubtitleStyle, parseSubtitles, SubtitleFileError } from '@shared/subtitles/files'
+import { agentTranscriptRange, blockedTranscriptCut } from '@shared/agent/transcript'
+import { unitsFromSegments } from '@shared/subtitles/transcript-editing'
+import { multicamAt, planMulticamGroup } from '@shared/document/multicam'
 import { InputError, invalidField, type ValidationIssue } from '@shared/document/validation-issue'
 import { isSolidColor } from '@shared/document/visual-source'
 import { EFFECTS } from '@shared/document/effects'
@@ -10,16 +17,9 @@ import { mergeTextStyle } from '@shared/subtitles/text-style'
 
 import type {
   Asset,
-  AnyClip,
   ClipOrigin,
-  SubtitleWord,
-  TextSource,
-  TextStyle,
-  TextAnimIn,
-  TextAnimOut,
   TrackKind,
   EffectType,
-  CensorshipRegion,
   ProjectDocument
 } from '@shared/types/document'
 import {
@@ -39,61 +39,12 @@ import { makeTextClip } from '@renderer/subtitles/text-defaults'
 import { applyAutoSubtitles, planAutoSubtitles, transcribeClips, runAutoSubtitles } from '@renderer/subtitles/auto'
 import { clipPatch } from './clip-patch'
 
-export type AgentCommand =
-  | { op: 'addAsset'; asset: Asset }
-  | { op: 'addMedia'; assetId: string; at?: number; trackId?: string; ref?: string }
-  | { op: 'addColor'; color: string; at?: number; duration: number; trackId?: string; ref?: string }
-  | { op: 'freezeFrame'; clipId: string; at: number; duration: number; start?: number; ref?: string }
-  | {
-      op: 'addText'
-      text: string
-      at: number
-      duration?: number
-      style?: Partial<TextStyle>
-      animIn?: TextAnimIn
-      animOut?: TextAnimOut
-      source?: TextSource
-      speaker?: string
-      words?: SubtitleWord[]
-      ref?: string
-    }
-  | { op: 'split'; clipId: string; at?: number; times?: number[] }
-  | { op: 'remove'; clipId: string; ripple?: boolean }
-  | {
-      op: 'move'
-      clipId: string
-      start: number
-      trackId?: string
-      collision?: 'reject' | 'overwrite' | 'insert' | 'stack' | 'swap'
-      includeLinked?: boolean
-    }
-  | { op: 'update'; clipId: string; patch: Partial<AnyClip> }
-  | { op: 'detachAudio'; clipId: string }
-  | {
-      op: 'addEffect'
-      type: EffectType
-      at?: number
-      duration?: number
-      intensity?: number
-      freq?: number
-      region?: CensorshipRegion
-      ref?: string
-    }
-  | { op: 'removeTimeRanges'; ranges: TimeRange[] }
-  | { op: 'duplicate'; clipId: string }
-  | { op: 'addTrack'; kind: TrackKind }
-  | { op: 'setPlayhead'; t: number }
-  | { op: 'select'; clipId: string | null }
-  | { op: 'setProjectName'; name: string }
-  | { op: 'setDoc'; doc: ProjectDocument; path?: string }
-  | { op: 'replaceDoc'; doc: ProjectDocument }
-  | { op: 'markSaved'; path: string; writtenDoc?: ProjectDocument; expectedSession?: number }
-  | { op: 'addSfx'; assetId: string; at: number; volume?: number; ref?: string }
-  | { op: 'undo' }
-  | { op: 'redo' }
+export type { AgentCommand } from '@shared/agent/commands'
 
 const EFFECT_TYPES = new Set(EFFECTS.map(({ type }) => type))
 const TRACK_KINDS = new Set<TrackKind>(['video', 'audio', 'text', 'effect'])
+// Store session and revision counters restart on renderer reload.
+const rendererSession = genId('renderer')
 
 function assertSafeValue(value: unknown, field: string, depth = 0): void {
   if (depth > 16) throw invalidField(field, 'nested at most 16 levels', value)
@@ -151,8 +102,47 @@ function assertCommand(value: unknown): asserts value is AgentCommand {
     case 'addText':
       string('text'); finite('at'); finite('duration', true)
       string('ref', true); string('speaker', true)
+      string('trackId', true); string('template', true); string('preset', true)
       if ((command.at as number) < 0) throw invalid('at', '>= 0 seconds')
       if (typeof command.duration === 'number' && command.duration <= 0) throw invalid('duration', '> 0 seconds')
+      break
+    case 'importSubtitles':
+      if (command.format !== 'srt' && command.format !== 'vtt') throw invalid('format', 'srt or vtt')
+      string('content'); finite('at', true); string('preset', true)
+      if ((command.at as number) < 0) throw invalid('at', '>= 0 seconds')
+      break
+    case 'cutTranscript':
+      // Validated against the live units after any earlier edits in this batch.
+      break
+    case 'createMulticam':
+      if (!Array.isArray(command.clipIds) || command.clipIds.length < 2 ||
+          command.clipIds.some(id => typeof id !== 'string' || !id) ||
+          new Set(command.clipIds).size !== command.clipIds.length) {
+        throw invalid('clipIds', 'two or more distinct video clip IDs')
+      }
+      if (command.offsets !== undefined && (!isRecord(command.offsets) ||
+          Object.values(command.offsets).some(offset => !Number.isFinite(offset)))) {
+        throw invalid('offsets', 'a map of video clip IDs to finite offsets in source seconds')
+      }
+      break
+    case 'cutMulticam':
+      string('clipId', true)
+      string('groupId', true)
+      finite('at')
+      if ((command.at as number) < 0) throw invalid('at', '>= 0 seconds')
+      if ((command.clipId === undefined) === (command.groupId === undefined)) {
+        throw invalid('groupId', 'exactly one of groupId or clipId')
+      }
+      if (!Number.isSafeInteger(command.angle) || (command.angle as number) < 1) throw invalid('angle', 'a positive integer')
+      break
+    case 'pasteAttributes':
+      string('sourceClipId')
+      for (const field of ['clipIds', 'groups']) {
+        const list = command[field]
+        if (!Array.isArray(list) || !list.length || list.some(item => typeof item !== 'string')) {
+          throw invalid(field, 'a non-empty array of strings')
+        }
+      }
       break
     case 'split':
       string('clipId'); finite('at', true)
@@ -163,7 +153,11 @@ function assertCommand(value: unknown): asserts value is AgentCommand {
         if (index >= 0) throw invalidField(`split.times[${index}]`, 'a finite number', command.times[index])
       }
       break
-    case 'remove': case 'detachAudio': case 'duplicate': string('clipId'); break
+    case 'remove':
+      string('clipId')
+      if (command.ripple !== undefined && typeof command.ripple !== 'boolean') throw invalid('ripple', 'a boolean')
+      break
+    case 'detachAudio': case 'duplicate': string('clipId'); break
     case 'move':
       string('clipId'); finite('start')
       if ((command.start as number) < 0) throw invalid('start', '>= 0 seconds')
@@ -229,7 +223,7 @@ function snapshot(commandResults?: CommandResult[], recoveryId?: string) {
     selectedClipId: s.selectedClipId,
     duration: projectDuration(s.doc),
     dirty: s.doc !== s.savedDoc,
-    target: getDocumentTarget(),
+    target: { ...getDocumentTarget(), rendererSession },
     ...(commandResults ? { commandResults } : {}),
     ...(recoveryId ? { recoveryId } : {})
   }
@@ -247,6 +241,10 @@ interface CommandResult extends Partial<ClipPlacement> {
   // `update` reports the final window; `move` reports the destination track.
   actual?: { start: number; end?: number; trackId?: string } | null
   createdClips?: ClipPlacement[]
+  updatedClipIds?: string[]
+  range?: TimeRange
+  groupId?: string
+  cameras?: { angle: number; clipId: string; audioClipId?: string }[]
 }
 
 class CommandRejected extends InputError {
@@ -259,12 +257,13 @@ class BatchRejected extends Error {
   constructor(index: number, commands: AgentCommand[], cause: unknown, ranEarlier: boolean) {
     super(cause instanceof Error ? cause.message : String(cause))
     const failed = cause instanceof CommandRejected ? cause.result : undefined
+    const reason = cause instanceof InputError ? cause.issue.reason : undefined
     this.details = {
       index,
       ...(cause instanceof InputError ? cause.issue : {}),
       ...(typeof commands[index]?.op === 'string' && /^[A-Za-z]{1,40}$/.test(commands[index].op) ? { op: commands[index].op } : {}),
       commandResults: Array.from({ length: commands.length }, (_, i) => {
-        if (i === index) return { applied: false, reason: this.message, ...failed }
+        if (i === index) return { applied: false, reason: reason ?? this.message, ...failed }
         return { applied: false, reason: i < index && ranEarlier ? 'rolled_back' : 'not_run' }
       })
     }
@@ -338,23 +337,98 @@ function runCommand(cmd: AgentCommand, cutSequenceId?: string | null): CommandRe
         if (error instanceof InputError) throw new InputError(error.issue)
         throw error
       }
+    case 'cutTranscript': {
+      const range = agentTranscriptRange(st.doc, st.activeSequenceId, cmd)
+      const issue = st.cutTranscript(range, getDocumentTarget(st))
+      if (issue === 'revision_conflict') throw new EditorConflict(issue, 'Retry on the active, idle timeline.')
+      if (issue) throw blockedTranscriptCut('cutTranscript.range', range, issue)
+      return { applied: true, range, createdClips: createdClips(st.doc) }
+    }
+    case 'createMulticam': {
+      const plan = planMulticamGroup(st.doc, cmd.clipIds, cmd.offsets, st.activeSequenceId)
+      if (!plan.cameras) throw invalidField('createMulticam.clipIds', 'moving video clips on separate unlocked tracks with matching windows, or offsets for a common trim', cmd.clipIds)
+      if (plan.cameras.some(c => c.video.origin?.accepted || c.audio?.origin?.accepted)) {
+        throw invalidField('createMulticam.clipIds', 'clips without owner-accepted edits', cmd.clipIds)
+      }
+      st.groupMulticam(cmd.clipIds, cmd.offsets)
+      const member = findClip(useEditorStore.getState().doc, plan.cameras[0].video.id)?.clip
+      const groupId = member && 'multicam' in member && member.multicam?.groupId
+      if (!groupId) throw invalidField('createMulticam.clipIds', 'a valid multicamera selection', cmd.clipIds)
+      const cameras = plan.cameras.map(c => ({ angle: c.angle, clipId: c.video.id, ...(c.audio ? { audioClipId: c.audio.id } : {}) }))
+      return { applied: true, groupId, cameras, range: { start: plan.start, end: plan.end } }
+    }
+    case 'cutMulticam': {
+      const member = cmd.clipId && findClip(st.doc, cmd.clipId)?.clip
+      const groupId = cmd.groupId ?? (member && 'multicam' in member ? member.multicam?.groupId : undefined)
+      if (!groupId) throw invalidField('cutMulticam.clipId', 'a clip belonging to a multicamera group', cmd.clipId)
+      if (member && (member.sequenceId ?? null) !== st.activeSequenceId) {
+        throw invalidField('cutMulticam.clipId', 'a member of the active sequence', cmd.clipId)
+      }
+      const plan = multicamAt(st.doc, groupId, cmd.at, st.activeSequenceId)
+      if (!plan.cameras) throw invalidField('cutMulticam.at', 'a timeline time inside a synchronized unlocked group in the active sequence', cmd.at)
+      if (plan.cameras.some(c => c.video.origin?.accepted || c.audio?.origin?.accepted)) {
+        throw invalidField('cutMulticam.groupId', 'a segment without owner-accepted clips', groupId)
+      }
+      st.cutMulticamAngle(groupId, cmd.angle, cmd.at)
+      if (useEditorStore.getState().doc === st.doc) {
+        throw invalidField('cutMulticam.angle', 'a visible camera other than the current one', cmd.angle)
+      }
+      return { applied: true, groupId, range: { start: cmd.at, end: plan.end }, createdClips: createdClips(st.doc) }
+    }
+    case 'pasteAttributes': {
+      const source = findClip(st.doc, cmd.sourceClipId)
+      const trackKind = st.doc.tracks.find(track => track.id === source?.trackId)?.kind
+      if (!source || !trackKind) throw invalidField('pasteAttributes.sourceClipId', 'an existing source clip ID', cmd.sourceClipId)
+      const updatedClipIds = st.pasteAttributes({ clip: source.clip, trackKind }, cmd.clipIds, cmd.groups)
+      return { applied: true, updatedClipIds, reason: updatedClipIds.length ? 'updated' : 'unchanged' }
+    }
+    case 'importSubtitles': {
+      const preset = cmd.preset === undefined ? undefined : findTextPreset(cmd.preset)
+      if (cmd.preset !== undefined && !preset) throw invalidField('importSubtitles.preset', 'a text preset ID from GET /capabilities', cmd.preset)
+      const style = fileSubtitleStyle(st.doc.canvas)
+      try {
+        const cues = parseSubtitles(cmd.content, cmd.format)
+        st.importSubtitles(cues, preset?.apply(style) ?? style, cmd.at ?? 0)
+      } catch (err) {
+        if (err instanceof SubtitleFileError) throw invalidField('importSubtitles.content', err.message, cmd.content)
+        throw err
+      }
+      return creation(st.doc)
+    }
     case 'addText': {
       const clip = makeTextClip(cmd.at, cmd.text)
-      if (cmd.duration) clip.end = cmd.at + cmd.duration
+      if (cmd.duration !== undefined) clip.end = cmd.at + cmd.duration
+      if (!Number.isFinite(clip.end) || clip.end <= clip.start) {
+        throw invalidField('addText.duration', 'a duration producing a finite end greater than at', cmd.duration)
+      }
+      if (cmd.template !== undefined) {
+        const fields = titleTemplateFields(cmd.template, st.doc.canvas)
+        if (!fields) throw invalidField('addText.template', 'a title template ID from GET /capabilities', cmd.template)
+        Object.assign(clip, fields)
+      }
+      if (cmd.preset !== undefined) {
+        const preset = findTextPreset(cmd.preset)
+        if (!preset) throw invalidField('addText.preset', 'a text preset ID from GET /capabilities', cmd.preset)
+        clip.style = preset.apply(clip.style)
+      }
       if (cmd.style !== undefined) {
         if (!isRecord(cmd.style)) throw invalidField('addText.style', 'an object', cmd.style)
         clip.style = mergeTextStyle(clip.style, cmd.style)
-        const issue = textStyleIssue(clip.style, 'addText.style')
-        if (issue) throw new InputError(issue)
       }
-      if (cmd.animIn) clip.animIn = cmd.animIn
-      if (cmd.animOut) clip.animOut = cmd.animOut
-      clip.source = cmd.source ?? 'agent'
+      if (cmd.animIn !== undefined) clip.animIn = cmd.animIn
+      if (cmd.animOut !== undefined) clip.animOut = cmd.animOut
+      if (cmd.animInDuration !== undefined) clip.animInDuration = cmd.animInDuration
+      if (cmd.animOutDuration !== undefined) clip.animOutDuration = cmd.animOutDuration
+      clip.source = cmd.source === undefined ? 'agent' : cmd.source
       clip.speaker = cmd.speaker
       clip.words = cmd.words
-      const track = st.doc.tracks.find((t) => t.kind === 'text')
-      if (!track) throw invalidField('addText.trackId', 'an existing unlocked text track', undefined)
-      if (track.locked) throw invalidField(`${cmd.op}.trackId`, 'an unlocked track ID', track.id)
+      if (cmd.motionPath !== undefined) clip.motionPath = cmd.motionPath
+      clip.karaoke = cmd.karaoke
+      const issue = clipIssue(clip, 'addText', 'text', new Map())
+      if (issue) throw new InputError(issue)
+      const track = st.doc.tracks.find(t => t.kind === 'text' && !t.locked &&
+        (cmd.trackId === undefined || t.id === cmd.trackId))
+      if (!track) throw invalidField('addText.trackId', 'an existing unlocked text track ID', cmd.trackId)
       st.addClip(track.id, clip)
       return creation(st.doc, clip.id, clip.start, cmd.ref)
     }
@@ -423,7 +497,12 @@ function runCommand(cmd: AgentCommand, cutSequenceId?: string | null): CommandRe
         st.doc.assets.find(asset => asset.id === target.assetId)?.type !== 'color')) {
         throw invalidField('update.patch.color', 'provided only for a solid color clip', cmd.patch.color)
       }
-      const { applied, reason, actual } = st.updateClip(cmd.clipId, clipPatch(track.kind, found.clip, cmd.patch))
+      const patch = clipPatch(track.kind, found.clip, cmd.patch)
+      if ('motionPath' in patch || (track.kind === 'effect' && 'effect' in patch && patch.effect?.region?.keyframes)) {
+        const issue = clipIssue({ ...found.clip, ...patch }, 'update.patch', track.kind, new Map())
+        if (issue) throw new InputError(issue)
+      }
+      const { applied, reason, actual } = st.updateClip(cmd.clipId, patch)
       if (!applied && reason !== 'no-change') {
         const patch = cmd.patch as Record<string, unknown>
         const timingField = ['start', 'speed', 'end', 'outPoint', 'inPoint'].find(key => key in patch) ?? 'start'
@@ -456,13 +535,18 @@ function runCommand(cmd: AgentCommand, cutSequenceId?: string | null): CommandRe
         throw invalidField('detachAudio.clipId', 'an editable video clip with detachable audio', cmd.clipId)
       }
       return creation(st.doc)
-    case 'addEffect':
-      st.addEffect(
-        { type: cmd.type, intensity: cmd.intensity, freq: cmd.freq, region: cmd.region },
-        cmd.at,
-        cmd.duration
-      )
+    case 'addEffect': {
+      const start = cmd.at ?? st.playhead
+      const end = start + (cmd.duration ?? 3)
+      if (!Number.isFinite(end) || end <= start) throw invalidField('addEffect.duration', 'a duration producing a finite end greater than at', cmd.duration)
+      const effect = {
+        type: cmd.type, intensity: cmd.intensity, freq: cmd.freq, region: cmd.region, intensityKeyframes: cmd.intensityKeyframes
+      }
+      const issue = clipIssue({ id: '', start, end, effect }, 'addEffect', 'effect', new Map())
+      if (issue) throw new InputError({ ...issue, field: issue.field.replace('addEffect.effect.', 'addEffect.') })
+      st.addEffect(effect, start, cmd.duration)
       return creation(st.doc, useEditorStore.getState().selectedClipId ?? undefined, cmd.at ?? st.playhead, cmd.ref)
+    }
     case 'removeTimeRanges':
       st.removeRanges(cmd.ranges, cutSequenceId)
       if (st.doc === useEditorStore.getState().doc) throw invalidField('removeTimeRanges.ranges', 'time ranges that intersect editable clips', cmd.ranges)
@@ -541,9 +625,11 @@ function runCommand(cmd: AgentCommand, cutSequenceId?: string | null): CommandRe
 
 interface CommandBatch {
   commands: AgentCommand[]
+  /** Internal plan replacements keep the active sequence after validation. */
+  keepSequence?: boolean
   force?: boolean
   origin?: unknown
-  expectedTarget?: DocumentTarget
+  expectedTarget?: DocumentTarget & { rendererSession?: string }
 }
 
 function batchOrigin(value: unknown): ClipOrigin {
@@ -641,10 +727,11 @@ export async function handleAgentAction(
   // Subtitle macros (local Whisper). 'transcribe' is read-only; 'autoSubtitles'
   // applies everything as one undo step (gesture managed inside the helper).
   if (action === 'transcribe') {
-    const p = (payload ?? {}) as Parameters<typeof transcribeClips>[2] & { clipId?: string }
-    return {
-      segments: await transcribeClips(p.clipId, onProgress, { ...p, signal })
-    }
+    const p = (payload ?? {}) as Parameters<typeof transcribeClips>[2] & { clipId?: string; expectedTarget?: DocumentTarget }
+    const target = p.expectedTarget ?? getDocumentTarget()
+    assertDocumentTarget(target)
+    const segments = await transcribeClips(p.clipId, onProgress, { ...p, signal }, target)
+    return { segments, units: unitsFromSegments(segments) }
   }
   if (action === 'autoSubtitles') {
     const p = (payload ?? {}) as Parameters<typeof runAutoSubtitles>[0]
@@ -682,12 +769,18 @@ export async function handleAgentAction(
     if (commands.length > 1 && commands.some((c) => c.op === 'setDoc' || c.op === 'replaceDoc' || c.op === 'markSaved')) {
       throw invalidField('commands', 'exactly one command when using setDoc, replaceDoc or markSaved', commands)
     }
-    if (batch.expectedTarget) assertDocumentTarget(batch.expectedTarget)
+    if (batch.expectedTarget) {
+      if (batch.expectedTarget.rendererSession !== undefined && batch.expectedTarget.rendererSession !== rendererSession) {
+        throw new EditorConflict('revision_conflict', 'The editor reloaded. Retry on the current timeline.')
+      }
+      assertDocumentTarget(batch.expectedTarget)
+    }
     signal?.throwIfAborted()
     const preview = action === 'preview'
     const origin = batchOrigin(batch.origin)
     const first = commands[0]
     if (first.op === 'setDoc' || first.op === 'replaceDoc') {
+      const sequenceId = batch.keepSequence && first.op === 'replaceDoc' ? batch.expectedTarget?.sequenceId : null
       if (preview) {
         const previous = useEditorStore.getState()
         try {
@@ -702,6 +795,7 @@ export async function handleAgentAction(
         try {
           if (first.op === 'setDoc') previous.setDoc(first.doc)
           else previous.replaceDoc(first.doc)
+          if (sequenceId) useEditorStore.getState().enterSequence(sequenceId)
           return snapshot([{ applied: true }])
         } finally {
           useEditorStore.setState(previous, true)
@@ -714,6 +808,7 @@ export async function handleAgentAction(
           undoable: first.op === 'replaceDoc',
           path: first.op === 'setDoc' ? first.path : undefined
         })
+        if (sequenceId) useEditorStore.getState().enterSequence(sequenceId)
         return snapshot([{ applied: true }], recoveryId)
       } catch (error) {
         if (!(error instanceof EditorConflict)) {

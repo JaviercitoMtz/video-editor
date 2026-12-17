@@ -36,7 +36,7 @@ async function main() {
   delete env.ELECTRON_RENDERER_URL
   let converted
   try {
-    converted = await run(isPackaged ? packaged : require('electron'),
+    converted = await run(isPackaged ? packaged : require('./resolve-electron.cjs')(),
       [...(isPackaged ? [] : [root]), '--import-reel', '--reel', values.reel, '--project', values.project], env)
   } finally {
     if (process.env.VIDEO_EDITOR_SMOKE_KEEP === '1') console.error(`Kept reel import profile: ${profile}`)

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import type { ClipEffect, EffectType } from '@shared/types/document'
 import { EFFECTS } from '@shared/document/effects'
 import { DEFAULT_CENSORSHIP_REGION } from '@shared/document/censorship'
@@ -8,7 +8,16 @@ import { Button, IconButton, Input, Segmented, cx } from '@renderer/ui'
 import { IconBorrar, IconBuscar, IconCensura, IconFavorito } from '@renderer/ui/icons'
 import { PreviewNote, approximatePixelEffect } from './PreviewNote'
 import { EmptyState, PanelSection, PanelShell } from './PanelShell'
-import { EFFECT_LABELS } from './properties-kit'
+import {
+  CENSORSHIP_ITEMS,
+  SCOPE_TEXT,
+  censorshipMatches,
+  effectLabel,
+  effectMatches,
+  effectMeta,
+  usablePreset,
+  type EffectGroup
+} from './effects-catalog'
 import {
   EFFECT_LIBRARY_EVENT,
   type EffectPreset,
@@ -18,24 +27,10 @@ import {
   toggleEffectFavorite
 } from './effects-library'
 
-type EffectGroup = 'movimiento' | 'imagen'
-
-const EFFECT_META: Record<EffectType, { description: string; group: EffectGroup; keywords: string }> = {
-  shake: { description: 'Cámara en mano', group: 'movimiento', keywords: 'shake temblor' },
-  'zoom-in': { description: 'Golpe rápido hacia el sujeto', group: 'movimiento', keywords: 'zoom in punch' },
-  'zoom-out': { description: 'Se aleja del sujeto', group: 'movimiento', keywords: 'zoom out' },
-  pulse: { description: 'Latido de escala para golpes y ritmo', group: 'movimiento', keywords: 'pulse beat' },
-  wiggle: { description: 'Balanceo de lado a lado', group: 'movimiento', keywords: 'wiggle' },
-  spin: { description: 'Giro continuo', group: 'movimiento', keywords: 'spin rotar' },
-  glitch: { description: 'Canales de color separados', group: 'imagen', keywords: 'glitch rgb' },
-  blur: { description: 'Desenfoca todo durante un rato', group: 'imagen', keywords: 'blur' },
-  flash: { description: 'Golpe de brillo', group: 'imagen', keywords: 'flash brillo' },
-  vignette: { description: 'Oscurece los bordes de la imagen', group: 'imagen', keywords: 'vignette' },
-  'program-fade': { description: 'Funde todo a negro, textos incluidos', group: 'imagen', keywords: 'fade negro salida' }
-}
-
 const GROUP_TITLE: Record<EffectGroup, string> = { movimiento: 'Movimiento', imagen: 'Imagen' }
 const DURATIONS = ['0.5', '1', '2', '3', '5'] as const
+/** Colour effects share a split before/after still instead of a moving subject. */
+const COLOR_PREVIEWS = new Set<string>(['grayscale', 'sepia', 'invert'])
 
 function formatTime(seconds: number): string {
   const minutes = Math.floor(seconds / 60)
@@ -46,9 +41,9 @@ function seconds(value: number): string {
   return `${String(value).replace('.', ',')} ${value === 1 ? 'segundo' : 'segundos'}`
 }
 
-function EffectPreview({ type }: { type: EffectType }) {
+function EffectPreview({ type }: { type: string }) {
   return (
-    <span className={`effect-preview effect-preview--${type}`} aria-hidden="true">
+    <span className={cx('effect-preview', `effect-preview--${type}`, COLOR_PREVIEWS.has(type) && 'effect-preview--color')} aria-hidden="true">
       <span className="effect-preview__frame">
         <span className="effect-preview__ghost" />
         <span className="effect-preview__subject" />
@@ -60,6 +55,7 @@ function EffectPreview({ type }: { type: EffectType }) {
 function EffectTile({
   label,
   description,
+  scope,
   effect,
   duration,
   favorite,
@@ -69,6 +65,7 @@ function EffectTile({
 }: {
   label: string
   description: string
+  scope: string
   effect: ClipEffect
   duration: number
   favorite?: boolean
@@ -76,8 +73,9 @@ function EffectTile({
   onFavorite?: () => void
   onRemovePreset?: () => void
 }) {
-  const note = useId()
+  const id = useId()
   const approximate = effect.region ? effect.region.mode === 'blur' : approximatePixelEffect(effect.type)
+  const describedBy = [description && `${id}-description`, `${id}-scope`, approximate && `${id}-note`].filter(Boolean).join(' ')
   return (
     <li
       draggable
@@ -91,14 +89,15 @@ function EffectTile({
         type="button"
         onClick={onAdd}
         aria-label={`Añadir ${label} durante ${seconds(duration)}`}
-        aria-describedby={approximate ? note : undefined}
+        aria-describedby={describedBy}
         className="block w-full p-2 text-left outline-offset-[-2px] hover:bg-bg3"
       >
         <EffectPreview type={effect.type} />
         <span className="mt-1.5 block break-words pr-1 text-label font-semibold text-tx1">{label}</span>
-        <span className="mt-0.5 block text-label leading-snug text-tx3">{description}</span>
+        {description && <span id={`${id}-description`} className="mt-0.5 block text-label leading-snug text-tx3">{description}</span>}
+        <span id={`${id}-scope`} className="sr-only">{scope}.</span>
       </button>
-      {approximate && <div className="px-2 pb-2"><PreviewNote id={note}>Vista previa aproximada</PreviewNote></div>}
+      {approximate && <div className="px-2 pb-2"><PreviewNote id={`${id}-note`}>Vista previa aproximada</PreviewNote></div>}
       <div className="absolute right-1 top-1">
         {onFavorite && (
           <IconButton
@@ -126,52 +125,52 @@ export function EffectsPanel() {
   const [duration, setDuration] = useState<(typeof DURATIONS)[number]>('1')
   const [query, setQuery] = useState('')
   const [announcement, setAnnouncement] = useState('')
-  const regionalBlurNote = useId()
+  const censorshipId = useId()
   const [favorites, setFavorites] = useState<string[]>(() => loadEffectFavorites())
-  const [presets, setPresets] = useState<EffectPreset[]>(() => loadEffectPresets())
+  const [storedPresets, setStoredPresets] = useState<EffectPreset[]>(() => loadEffectPresets())
   const seconds_ = Number(duration)
 
   useEffect(() => {
     const refresh = (): void => {
       setFavorites(loadEffectFavorites())
-      setPresets(loadEffectPresets())
+      setStoredPresets(loadEffectPresets())
     }
     window.addEventListener(EFFECT_LIBRARY_EVENT, refresh)
     return () => window.removeEventListener(EFFECT_LIBRARY_EVENT, refresh)
   }, [])
 
-  const normalized = query.trim().toLowerCase()
-  const matches = (type: EffectType, label: string): boolean => {
-    const meta = EFFECT_META[type]
-    return !normalized || `${label} ${meta.description} ${meta.keywords}`.toLowerCase().includes(normalized)
-  }
-  const label = (type: EffectType): string => EFFECT_LABELS[type] ?? type
+  const presets = useMemo(() => storedPresets.map(usablePreset).filter((preset): preset is EffectPreset => preset !== null), [storedPresets])
+  const unusablePresets = storedPresets.length - presets.length
 
   const groups = (['movimiento', 'imagen'] as const).map((group) => ({
     group,
-    effects: EFFECTS.filter((effect) => EFFECT_META[effect.type].group === group && matches(effect.type, label(effect.type)))
+    effects: EFFECTS.filter((effect) => effectMeta(effect.type).group === group && effectMatches(effect.type, query))
   }))
-  const favoriteEffects = EFFECTS.filter((effect) => favorites.includes(effect.type) && matches(effect.type, label(effect.type)))
-  const visiblePresets = presets.filter((preset) => matches(preset.effect.type, preset.name))
-  const showCensorship = !normalized || 'censura blur desenfoque pixelado pixelar zona ocultar'.includes(normalized)
-  const resultCount = groups.reduce((count, group) => count + group.effects.length, 0) + visiblePresets.length + (showCensorship ? 1 : 0)
+  const favoriteEffects = EFFECTS.filter((effect) => favorites.includes(effect.type) && effectMatches(effect.type, query))
+  const visiblePresets = presets.filter((preset) => effectMatches(preset.effect.type, query, preset.name))
+  const censorship = CENSORSHIP_ITEMS.filter((item) => censorshipMatches(item, query))
+  const resultCount = groups.reduce((count, group) => count + group.effects.length, 0) + visiblePresets.length + censorship.length
 
   const onAdd = (effect: ClipEffect, name: string, effectDuration = seconds_): void => {
     addEffect(JSON.parse(JSON.stringify(effect)) as ClipEffect, playhead, effectDuration)
     setAnnouncement(`${name} añadido en ${formatTime(playhead)} durante ${seconds(effectDuration)}.`)
   }
-  const tile = (type: EffectType, key: string, favorite: boolean) => (
-    <EffectTile
-      key={key}
-      label={label(type)}
-      description={EFFECT_META[type].description}
-      effect={{ type }}
-      duration={seconds_}
-      favorite={favorite}
-      onAdd={() => onAdd({ type }, label(type))}
-      onFavorite={() => setFavorites(toggleEffectFavorite(type))}
-    />
-  )
+  const tile = (type: EffectType, key: string, favorite: boolean) => {
+    const meta = effectMeta(type)
+    return (
+      <EffectTile
+        key={key}
+        label={effectLabel(type)}
+        description={meta.description}
+        scope={SCOPE_TEXT[meta.scope]}
+        effect={{ type }}
+        duration={seconds_}
+        favorite={favorite}
+        onAdd={() => onAdd({ type }, effectLabel(type))}
+        onFavorite={() => setFavorites(toggleEffectFavorite(type))}
+      />
+    )
+  }
 
   return (
     <PanelShell title="Efectos" aside={`en el cabezal · ${formatTime(playhead)}`}>
@@ -189,7 +188,9 @@ export function EffectsPanel() {
             options={DURATIONS.map((value) => ({ value, label: `${value.replace('.', ',')} s` }))}
           />
         </div>
-        <p className="text-label text-tx3">Clic para ponerlo en el cabezal, o arrástralo a la línea de tiempo.</p>
+        <p className="text-label text-tx3">
+          Haz clic para insertarlo en el cabezal o arrástralo al tramo que quieras. Solo Fundido a negro afecta también a los textos.
+        </p>
 
         {resultCount === 0 && (
           <EmptyState action={<Button size="sm" variant="ghost" onClick={() => setQuery('')}>Borrar la búsqueda</Button>}>
@@ -204,7 +205,8 @@ export function EffectsPanel() {
                 <EffectTile
                   key={preset.id}
                   label={preset.name}
-                  description={`${label(preset.effect.type)} · ${String(preset.duration).replace('.', ',')} s`}
+                  description={`${effectLabel(preset.effect.type)} · ${String(preset.duration).replace('.', ',')} s`}
+                  scope={SCOPE_TEXT[effectMeta(preset.effect.type).scope]}
                   effect={preset.effect}
                   duration={preset.duration}
                   onAdd={() => onAdd(preset.effect, preset.name, preset.duration)}
@@ -229,26 +231,32 @@ export function EffectsPanel() {
           ) : null
         )}
 
-        {showCensorship && (
+        {censorship.length > 0 && (
           <PanelSection title="Censura">
-            <p className="text-label text-tx2">Oculta una zona del video. El rectángulo y la duración se ajustan en Propiedades.</p>
+            <p id={`${censorshipId}-help`} className="text-label text-tx2">Oculta una zona del video, no los textos. El rectángulo y la duración se ajustan en Propiedades.</p>
             <div className="grid grid-cols-2 gap-2">
-              {(['pixelate', 'blur'] as const).map((mode) => (
+              {censorship.map((item) => (
                 <Button
-                  key={mode}
+                  key={item.mode}
                   icon={IconCensura}
-                  aria-describedby={mode === 'blur' ? regionalBlurNote : undefined}
-                  onClick={() => onAdd({ type: 'blur', intensity: 0.75, region: { ...DEFAULT_CENSORSHIP_REGION, mode } }, mode === 'blur' ? 'Desenfoque de zona' : 'Pixelado de zona')}
+                  aria-describedby={[`${censorshipId}-duration`, `${censorshipId}-help`, item.mode === 'blur' && `${censorshipId}-note`].filter(Boolean).join(' ')}
+                  onClick={() => onAdd({ type: 'blur', intensity: 0.75, region: { ...DEFAULT_CENSORSHIP_REGION, mode: item.mode } }, item.added)}
                 >
-                  {mode === 'blur' ? 'Desenfocar zona' : 'Pixelar zona'}
+                  {item.label}
                 </Button>
               ))}
             </div>
-            <PreviewNote id={regionalBlurNote}>El desenfoque de zona es aproximado en la vista previa. El MP4 lleva el resultado exacto.</PreviewNote>
+            <span id={`${censorshipId}-duration`} className="sr-only">Durante {seconds(seconds_)}.</span>
+            {censorship.some((item) => item.mode === 'blur') && (
+              <PreviewNote id={`${censorshipId}-note`}>El desenfoque de zona es aproximado en la vista previa. El MP4 lleva el resultado exacto.</PreviewNote>
+            )}
           </PanelSection>
         )}
 
-        <p className="text-label text-tx3">Para guardar un preajuste, selecciona un clip de efecto y usa Propiedades.</p>
+        <p className="text-label text-tx3">
+          Para guardar un preajuste, selecciona un clip de efecto y usa Propiedades.
+          {unusablePresets > 0 && ` ${unusablePresets === 1 ? 'Un preajuste guardado no se puede usar' : `${unusablePresets} preajustes guardados no se pueden usar`} en esta versión y queda oculto.`}
+        </p>
         <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
       </div>
     </PanelShell>

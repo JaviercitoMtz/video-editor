@@ -59,16 +59,19 @@ const fmt = (n: number): string => String(Number(n.toFixed(6)))
 export function piecewiseExpr(points: Array<{ t: number; v: number }>, varName = 't'): string {
   if (points.length === 0) return '0'
   if (points.length === 1) return fmt(points[0].v)
-  let expr = fmt(points[points.length - 1].v)
-  for (let i = points.length - 2; i >= 0; i--) {
-    const a = points[i]
-    const b = points[i + 1]
-    const seg =
-      a.v === b.v
-        ? fmt(a.v)
-        : `(${fmt(a.v)}+${fmt(b.v - a.v)}*(${varName}-${fmt(a.t)})/${fmt(b.t - a.t)})`
-    expr = `if(lt(${varName},${fmt(b.t)}),${seg},${expr})`
+  // FFmpeg rejects deeply nested expressions. A tracked subject can have
+  // hundreds of points, so compile a binary decision tree of linear segments.
+  const segment = (lo: number, hi: number): string => {
+    if (lo !== hi) {
+      const mid = Math.ceil((lo + hi) / 2)
+      return `if(lt(${varName},${fmt(points[mid].t)}),${segment(lo, mid - 1)},${segment(mid, hi)})`
+    }
+    const a = points[lo]
+    const b = points[lo + 1]
+    if (!b || a.v === b.v || b.t - a.t < 0.000001) return fmt(a.v)
+    return `(${fmt(a.v)}+${fmt(b.v - a.v)}*(${varName}-${fmt(a.t)})/${fmt(b.t - a.t)})`
   }
+  const expr = segment(0, points.length - 1)
   return `if(lt(${varName},${fmt(points[0].t)}),${fmt(points[0].v)},${expr})`
 }
 

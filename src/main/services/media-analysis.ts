@@ -4,6 +4,7 @@ import { promises as fs } from 'fs'
 import { basename, join, resolve } from 'path'
 import { tmpdir } from 'os'
 import { ffmpegBin, ffprobeBin } from '../ffmpeg/bin-paths'
+import { SOURCE_AUDIO_CLOCK } from '../ffmpeg/audio-clock'
 import { cachedMediaJson } from './media-cache'
 import { invalidField } from '@shared/document/validation-issue'
 
@@ -441,7 +442,7 @@ async function analyzeAudio(
     const pcm = join(work, 'audio.raw')
     const result = await runProcess(ffmpegBin, [
       '-hide_banner', '-nostdin', '-nostats', ...input, ...durationArgs(range), '-vn', '-ac', '1', '-ar', String(options.sampleRate),
-      '-af', `silencedetect=noise=${options.noiseDb}dB:d=${options.minSilenceDuration}`,
+      '-af', `${SOURCE_AUDIO_CLOCK},silencedetect=noise=${options.noiseDb}dB:d=${options.minSilenceDuration}`,
       '-f', 's16le', '-acodec', 'pcm_s16le', pcm
     ], signal)
     stderr = result.stderr
@@ -588,6 +589,7 @@ function optionsVariant(options: NormalizedRequest): string {
   return JSON.stringify({
     schemaVersion: MEDIA_ANALYSIS_SCHEMA_VERSION,
     features: options.features,
+    audioClock: options.features.includes('audio') ? SOURCE_AUDIO_CLOCK : undefined,
     range: options.range,
     scene: options.scene,
     audio: options.audio,

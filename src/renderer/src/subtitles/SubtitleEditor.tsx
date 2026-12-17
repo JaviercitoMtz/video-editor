@@ -1,12 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import type { TextClip, TextStyle } from '@shared/types/document'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import type { TextClip, TextStyle, TextTrack } from '@shared/types/document'
 import { mergeTextStyle } from '@shared/subtitles/text-style'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { findTextPreset, TEXT_PRESETS } from './text-presets'
 import { FONTS } from './text-defaults'
 import { Button as UiButton, buttonClass as buttonClassFor, controlClass } from '@renderer/ui'
 import { IconTextosEnLote } from '@renderer/ui/icons'
-import { timelineLanes } from '@renderer/timeline/track-names'
 
 const buttonClass = buttonClassFor({ size: 'sm' }) + ' disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-bg3'
 const inputClass = controlClass('sm')
@@ -14,7 +13,7 @@ const SPEAKER_COLORS = ['#FFFFFF', '#7DD3FC', '#FDA4AF', '#FDE68A']
 const FILTERS = {
   owner: 'Autor del clip', source: 'Origen del texto', batch: 'Lote', speaker: 'Persona', track: 'Pista'
 }
-const SOURCES = { manual: 'Manual', transcription: 'Transcripción', agent: 'Agente' }
+const SOURCES = { manual: 'Manual', subtitle: 'Subtítulo fijo', transcription: 'Transcripción', agent: 'Agente' }
 /** Spanish preset names by id; kept for older imports. The names live in `text-presets.ts`. */
 export const PRESET_NAMES: Record<string, string> = Object.fromEntries(TEXT_PRESETS.map((item) => [item.id, item.name]))
 const NUMBER_FIELDS = [
@@ -63,8 +62,11 @@ function PartialStyleForm({ disabled, apply }: { disabled: boolean; apply: (patc
   )
 }
 
-export function SubtitleEditorButton() {
-  const doc = useEditorStore(state => state.doc)
+// Share the panel's scope and track names so bulk edits cannot reach outside
+// a nested sequence, even when a speaker also appears in the main timeline.
+export function SubtitleEditorButton({ captions }: {
+  captions: Array<{ clip: TextClip; track: TextTrack; trackName: string }>
+}) {
   const [open, setOpen] = useState(false)
   const [filters, setFilters] = useState<TextFilters>(allFilters)
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
@@ -77,10 +79,6 @@ export function SubtitleEditorButton() {
   useEffect(() => {
     if (open && !dialogRef.current?.open) dialogRef.current?.showModal()
   }, [open])
-  // Same track names as the timeline headers («Subtítulos», «Títulos»…).
-  const captions = useMemo(() => timelineLanes(doc.tracks).flatMap(({ track, name }) => track.kind === 'text'
-    ? track.clips.map(clip => ({ clip, track, trackName: name }))
-    : []).sort((left, right) => left.clip.start - right.clip.start), [doc.tracks])
   const visible = captions.filter(({ clip, track }) =>
     (!filters.owner || filters.owner === (clip.origin?.by ?? missing)) &&
     (!filters.source || filters.source === clip.source) &&
@@ -120,10 +118,10 @@ export function SubtitleEditorButton() {
         ref={triggerRef}
         variant="ghost"
         icon={IconTextosEnLote}
-        aria-label={`Edición en lote${captions.length > 0 ? ` (${captions.length} textos)` : ''}`}
+        aria-label={`Edición en lote${captions.length > 0 ? ` (${captions.length} ${captions.length === 1 ? 'texto' : 'textos'})` : ''}`}
         tooltip="Filtra, selecciona y cambia muchos textos a la vez"
         disabled={captions.length === 0}
-        disabledReason="No hay textos en el proyecto"
+        disabledReason="No hay textos en la línea de tiempo actual"
         onClick={() => setOpen(true)}
       >
         Edición en lote…
@@ -136,7 +134,9 @@ export function SubtitleEditorButton() {
             <header className="flex items-start justify-between gap-2 border-b border-line px-4 py-3">
               <div>
                 <h2 id="subtitle-editor-title" className="text-title text-tx1">Edición de textos en lote</h2>
-                <p role="status" className="mt-1 text-label text-tx2">{visible.length} visibles · {targets.length} seleccionados. {status}</p>
+                <p role="status" className="mt-1 text-label text-tx2">
+                  {visible.length} {visible.length === 1 ? 'visible' : 'visibles'} · {targets.length} {targets.length === 1 ? 'seleccionado' : 'seleccionados'}. {status}
+                </p>
               </div>
               <button type="button" onClick={() => dialogRef.current?.close()} className={buttonClass}>Cerrar</button>
             </header>

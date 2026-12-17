@@ -42,6 +42,17 @@ function macroDoc(): ProjectDocument {
 }
 
 describe('agent macro planners', () => {
+  it('never turns empty, out-of-range or unusably short highlights into a full deletion', () => {
+    for (const highlights of [[], [{ start: 27, end: 30 }], [{ start: 1, end: 1.01 }]]) {
+      const plan = planMakeHighlightCut(macroDoc(), highlights)
+      expect(plan.commands).toEqual([])
+      expect(plan.summary).toMatchObject({ removedDuration: 0, estimatedDurationAfter: 20 })
+      expect(plan.warnings.length).toBeGreaterThan(0)
+    }
+    const zero = planMakeHighlightCut(macroDoc(), [{ start: 1, end: 5 }], { targetDuration: 0 })
+    expect(zero.commands).toEqual([])
+  })
+
   it('plans dead-air removal with padding and merges adjacent ranges', () => {
     const plan = planRemoveDeadAir(
       macroDoc(),
@@ -110,6 +121,25 @@ describe('agent macro planners', () => {
     ])
   })
 
+  it('keeps clips and markers outside the nested sequence in place when making a hook', () => {
+    const doc = macroDoc()
+    doc.sequences = [{ id: 'interview', name: 'Entrevista' }]
+    doc.markers = [{ id: 'intro', time: 3, label: 'Intro' }]
+    const video = doc.tracks.find(t => t.kind === 'video')!
+    video.clips.push({ id: 'inside', assetId: 'video-asset', inPoint: 0, outPoint: 5, sequenceId: 'interview', start: 1 })
+    const command = planCreateHook(doc, { start: 1, end: 3 }, {}, 'interview').commands[0]
+    if (command?.op !== 'replaceDoc') throw new Error('Expected replaceDoc')
+    const result = command.doc
+    expect(result.markers).toEqual(doc.markers)
+    expect(result.tracks.slice(1)).toEqual(doc.tracks.slice(1))
+    const clips = result.tracks.find(t => t.kind === 'video')!.clips
+    expect(clips.find(c => c.id === 'video')).toEqual(video.clips[0])
+    expect(clips.filter(c => c.sequenceId === 'interview')).toMatchObject([
+      { start: 0, inPoint: 0, outPoint: 2 }, { start: 3, id: 'inside' }
+    ])
+    expect(planCreateHook(doc, { start: 7, end: 9 }, {}, 'interview').commands).toEqual([])
+  })
+
   it('ducks only detected music and adds attack/release keyframes', () => {
     const plan = planDuckMusicUnderSpeech(macroDoc(), [{ start: 2, end: 4 }], { amount: 0.25, attack: 0.5, release: 0.5 })
     expect(plan.summary.affectedClipIds).toEqual(['music'])
@@ -146,7 +176,7 @@ describe('agent macro planners', () => {
       { start: 5, end: 6, text: '   ' }
     ])
     expect(plan.commands).toHaveLength(2)
-    expect(plan.commands[0]).toMatchObject({ op: 'addText', text: 'primero', at: 1, duration: 0.25, style: { x: 0.5, y: 0.85, outlineWidth: 6 } })
+    expect(plan.commands[0]).toMatchObject({ op: 'addText', source: 'subtitle', text: 'primero', at: 1, duration: 0.25, style: { x: 0.5, y: 0.85, outlineWidth: 6 } })
     expect(plan.commands[1]).toMatchObject({ op: 'addText', text: 'segundo', at: 3, duration: 1 })
   })
 })

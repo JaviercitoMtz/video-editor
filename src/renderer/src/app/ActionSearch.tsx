@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type R
 import { createPortal } from 'react-dom'
 import type { LucideIcon } from 'lucide-react'
 import type { Asset, TextClip } from '@shared/types/document'
+import { isCaption } from '@shared/subtitles/files'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { timelineLanes } from '@renderer/timeline/track-names'
 import { IconButton, Kbd, cx } from '@renderer/ui'
@@ -383,7 +384,7 @@ function Option({ id, item, ctx, active, onHover, onChoose }: {
       </>
     )
   } else if (item.kind === 'text') {
-    icon = item.clip.source === 'transcription' ? IconSubtitulo : IconTexto
+    icon = isCaption(item.clip) ? IconSubtitulo : IconTexto
     title = item.clip.text.trim() || 'Texto vacío'
     aside = (
       <>

@@ -220,6 +220,7 @@ async function saveDrafts({ app, page, api, profile, template, frame }) {
   await assertModal('Exportar', () => exactButton(page, 'Exportar').click())
   await assertModal('Recuperar copias', () => openFileMenu(page, /Recuperar copias/))
   await page.keyboard.press('Alt+2')
+  await page.getByRole('tablist', { name: 'Secciones de Textos' }).getByRole('tab', { name: 'Lista' }).click()
   await assertModal('Edición de textos en lote', () => page.getByRole('button', { name: /^Edición en lote/ }).click())
   return project
 }

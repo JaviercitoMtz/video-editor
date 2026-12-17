@@ -35,6 +35,40 @@ function styleFields(ass: string, name: string): string[] {
 }
 
 describe('ass builder', () => {
+  it('keeps the karaoke cursor through tracking points and creates consecutive ASS intervals', () => {
+    const moving = clip({
+      text: 'hoy sale', karaoke: true, words: [
+        { text: 'hoy', start: 0, end: 0.5 }, { text: 'sale', start: 0.5, end: 1 }
+      ], motionPath: [
+        { t: 0, dx: 0, dy: 0 }, { t: 0.5, dx: -0.25, dy: 0 }, { t: 0.75, dx: 0, dy: 0.05 }
+      ]
+    })
+    const lines = buildAss([moving], canvas).split('\n').filter(l => l.startsWith('Dialogue:'))
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toContain('\\move(540,1632,270,1632)')
+    expect(lines[1]).toContain('0:00:01.50,0:00:01.75')
+    expect(lines[1]).toContain('{\\kf0}hoy{\\kf50} sale')
+    expect(lines[2]).toContain('{\\kf0}hoy{\\kf0} sa{\\kf25}le')
+  })
+
+  it('samples slide and pop on the clip clock without restarting at path changes', () => {
+    const moving = clip({
+      animIn: 'slide-up', animInDuration: 0.5, animOut: 'pop', animOutDuration: 0.25,
+      motionPath: [{ t: 0, dx: 0, dy: 0 }, { t: 0.25, dx: 0.1, dy: 0 }, { t: 0.75, dx: 0.2, dy: 0 }]
+    })
+    const lines = buildAss([moving], canvas).split('\n').filter(l => l.startsWith('Dialogue:'))
+    expect(lines[0]).toContain('\\alpha&Hff&\\t(0,250,\\alpha&H80&)')
+    expect(lines[1]).toContain('\\alpha&H80&\\t(0,250,\\alpha&H00&)')
+    expect(lines.at(-1)).toContain('\\fscx0\\fscy0')
+    const times = lines.map(l => l.split(',').slice(1, 3))
+    expect(times[0][0]).toBe('0:00:01.00')
+    expect(times.at(-1)![1]).toBe('0:00:02.00')
+    for (let i = 1; i < times.length; i++) {
+      expect(times[i][0]).toBe(times[i - 1][1])
+      expect(times[i][0]).not.toEqual(times[i][1])
+    }
+  })
+
   it('shows corrected text in its normal color when the karaoke words are stale', () => {
     const ass = buildAss([clip({
       text: 'CORREGIDO',

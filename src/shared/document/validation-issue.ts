@@ -1,7 +1,7 @@
 export function validationIssue(field: string, expected: string, value: unknown) {
   let received: string | number | boolean | null
   if (typeof value === 'string') {
-    if (/(?:path|token|password|secret|key|text|label|speaker)$/i.test(field) || /(?:doc\.name|setProjectName\.name)$/.test(field)) {
+    if (/(?:path|token|password|secret|key|text|label|speaker|content)$/i.test(field) || /(?:doc\.name|setProjectName\.name)$/.test(field)) {
       received = '<redacted string>'
     } else {
       received = value.length > 80 ? `<string of ${value.length} characters>` : value
@@ -18,7 +18,7 @@ export function validationIssue(field: string, expected: string, value: unknown)
   return { field, expected, received }
 }
 
-export type ValidationIssue = ReturnType<typeof validationIssue>
+export type ValidationIssue = ReturnType<typeof validationIssue> & { reason?: string }
 
 export class InputError extends Error {
   constructor(readonly issue: ValidationIssue, message?: string) {

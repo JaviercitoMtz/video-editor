@@ -4,6 +4,7 @@ import { makeClipForAsset } from '@renderer/timeline/clip-factory'
 import { genId } from '@shared/document/ops'
 import { toMediaUrl } from '@renderer/player/media-url'
 import { transcribeAudio } from '@renderer/subtitles/transcribe'
+import { sourcePhrases } from '@shared/subtitles/transcript-editing'
 import { Button, Field, IconButton, Input, Select } from '@renderer/ui'
 import { IconBuscar, IconCerrar, IconEntrada, IconSalida } from '@renderer/ui/icons'
 
@@ -60,13 +61,7 @@ export function SourceViewer({ sourceId, visible }: { sourceId?: string; visible
         if (cancelled.current) break
         const st = useEditorStore.getState()
         if (st.doc.id !== projectId || st.doc.assets.find(a => a.id === original.id)?.path !== original.path) break
-        const phrases: typeof result.segments = []
-        for (const word of result.segments) {
-          const last = phrases.at(-1)
-          if (last && result.granularity === 'word' && word.start - last.end < 1 && word.end - last.start < 8 && !/[.!?]$/.test(last.text)) { last.text += ` ${word.text}`; last.end = word.end }
-          else phrases.push({ ...word })
-        }
-        segments = [...segments, ...phrases.map(s => ({ ...s, start: at + Math.max(0, s.start), end: Math.min(through, at + s.end) })).filter(s => s.end > s.start)]
+        segments = [...segments, ...sourcePhrases(result.segments, result.granularity, at, through)]
         st.updateAsset(original.id, { transcript: segments, transcriptLanguage: language, transcriptThrough: through })
       }
       setStatus(cancelled.current ? 'Pausado. Puedes continuar desde el último tramo guardado.' : 'Transcripción guardada en el proyecto.')

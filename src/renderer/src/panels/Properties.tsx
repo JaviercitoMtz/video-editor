@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import type { AnyClip, Asset, AudioClip, EffectClip, ProjectDocument, TextClip, Track, VideoClip } from '@shared/types/document'
 import { clipTimelineDuration, findClip, projectDuration } from '@shared/document/ops'
+import { isCaption } from '@shared/subtitles/files'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { Badge, Button, Kbd, Tabs, type TabItem } from '@renderer/ui'
 import {
@@ -85,7 +86,7 @@ function assetName(asset: Asset | undefined): string {
 }
 
 function isSubtitle(clip: TextClip): boolean {
-  return clip.source === 'transcription' || Boolean(clip.words?.length)
+  return isCaption(clip) || Boolean(clip.words?.length)
 }
 
 function clipTitle(kind: PropertiesKind, clip: AnyClip, asset: Asset | undefined): { type: string; name: string } {
@@ -359,7 +360,7 @@ export function Properties() {
   const active = items.some((item) => item.id === remembered) ? remembered! : items[0].id
 
   return (
-    <div className="flex h-full min-w-0 flex-col bg-bg1 text-body text-tx1">
+    <div className="clip-inspector flex h-full min-w-0 flex-col bg-bg1 text-body text-tx1">
       <ClipHeader kind={kind} clip={clip} track={track} doc={doc} asset={asset} />
       {clip.origin?.by === 'agent' && <AgentStrip clip={clip} locked={track.locked ?? false} />}
       <ClipActions clip={clip} />
@@ -368,7 +369,7 @@ export function Properties() {
         items={items}
         value={active}
         onChange={remember}
-        className="min-h-0 flex-1"
+        className="inspector-tabs min-h-0 flex-1"
         listClassName="px-1.5 [&>button]:px-[7px]"
         panelClassName="focus-visible:outline-offset-[-2px]"
       />

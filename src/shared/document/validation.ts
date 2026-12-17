@@ -1,5 +1,6 @@
 import { PROJECT_SCHEMA_VERSION, type ProjectDocument } from '../types/document'
-import { isCensorshipRegion } from './censorship'
+import { isCensorshipRegion, validBounds } from './censorship'
+import { EFFECTS } from './effects'
 import { isClipCrop, isSolidColor } from './visual-source'
 import { validationIssue, type ValidationIssue } from './validation-issue'
 
@@ -125,17 +126,35 @@ export function isClipTransform(value: unknown): boolean {
   return !clipTransformIssue(value, 'transform')
 }
 
-const MOTION_EFFECTS = ['shake', 'zoom-in', 'zoom-out', 'pulse', 'wiggle', 'spin']
-const TIMELINE_EFFECTS = [...MOTION_EFFECTS, 'glitch', 'blur', 'flash', 'vignette', 'program-fade']
+const MOTION_EFFECTS = EFFECTS.filter(effect => !effect.pixel).map(effect => effect.type)
+const TIMELINE_EFFECTS = EFFECTS.map(effect => effect.type)
+
+function pathIssue(value: unknown, field: string, isMask: boolean): Issue {
+  if (!Array.isArray(value)) return validationIssue(field, 'an array of keyframes', value)
+  let previous = -1
+  for (let index = 0; index < value.length; index++) {
+    const point: unknown = value[index]
+    const name = `${field}[${index}]`
+    if (!isRecord(point)) return validationIssue(name, 'a keyframe object', point)
+    const issue = range(point.t, name + '.t', 0) ??
+      check((point.t as number) > previous, name + '.t', 'a time after the preceding keyframe', point.t) ??
+      (isMask ? check(validBounds(point), name, 'a normalized rectangle inside the canvas', point)
+        : range(point.dx, name + '.dx', -1, 1) ?? range(point.dy, name + '.dy', -1, 1))
+    if (issue) return issue
+    previous = point.t as number
+  }
+}
 
 export function rectangleIssue(value: unknown, field: string, region: boolean): Issue {
   if (region ? isCensorshipRegion(value) : isClipCrop(value)) return
-  if (!value || typeof value !== 'object' || (!region && Array.isArray(value))) {
+  if (!isRecord(value)) {
     return validationIssue(field, 'a normalized rectangle object', value)
   }
   const { mode, x, y, width, height } = value as Record<string, unknown>
   const max = region ? 1.00000001 : 1
   return (region ? oneOf(mode, `${field}.mode`, ['blur', 'pixelate']) : undefined) ??
+    (region ? optional(value.shape, field + '.shape', (v, f) => oneOf(v, f, ['rectangle', 'ellipse'])) : undefined) ??
+    (region ? optional(value.keyframes, field + '.keyframes', (v, f) => pathIssue(v, f, true)) : undefined) ??
     range(x, `${field}.x`, 0) ?? range(y, `${field}.y`, 0) ??
     range(width, `${field}.width`, 0, Infinity, true) ?? range(height, `${field}.height`, 0, Infinity, true) ??
     check(region || (x as number) < 1, `${field}.x`, 'less than 1', x) ??
@@ -212,6 +231,12 @@ function mediaPath(value: unknown, field: string): Issue {
   return check(typeof value === 'string' && isAbsoluteMediaPath(value), field, 'an absolute media file path', value)
 }
 
+const wordsIssue: Check = (value, field) => array(value, field, (word, path) => {
+  if (!isRecord(word)) return validationIssue(path, 'an object', word)
+  return string(word.text, path + '.text') ?? range(word.start, path + '.start', 0) ??
+    range(word.end, path + '.end', word.start as number, Infinity, true)
+})
+
 const assetIssue: Check = (asset, field) => {
   if (typeof asset !== 'object' || asset === null) return validationIssue(field, 'an object', asset)
   const item = asset as Record<string, unknown>
@@ -221,7 +246,8 @@ const assetIssue: Check = (asset, field) => {
       const r = entry as Record<string, unknown>
       return range(r.start, `${f}.start`, 0) ??
         range(r.end, `${f}.end`, r.start as number, Infinity, true) ??
-        (key === 'transcript' ? string(r.text, `${f}.text`) : string(r.id, `${f}.id`) ?? string(r.label, `${f}.label`))
+        (key === 'transcript' ? string(r.text, f + '.text') ?? optional(r.words, f + '.words', wordsIssue)
+          : string(r.id, f + '.id') ?? string(r.label, f + '.label'))
     }))
     if (issue) return issue
   }
@@ -278,20 +304,17 @@ function mediaClipIssue(value: Record<string, unknown>, field: string, kind: unk
 
 function textClipIssue(value: Record<string, unknown>, field: string): Issue {
   return string(value.text, `${field}.text`) ?? textStyleIssue(value.style, `${field}.style`) ??
-    optional(value.source, `${field}.source`, (v, f) => oneOf(v, f, ['manual', 'transcription', 'agent'])) ??
+    optional(value.source, `${field}.source`, (v, f) => oneOf(v, f, ['manual', 'transcription', 'subtitle', 'agent'])) ??
     optional(value.speaker, `${field}.speaker`, string) ?? optional(value.karaoke, `${field}.karaoke`, bool) ??
-    optional(value.words, `${field}.words`, (v, f) => array(v, f, (word, path) => {
-      if (!isRecord(word)) return validationIssue(path, 'an object', word)
-      return string(word.text, `${path}.text`) ?? range(word.start, `${path}.start`, 0) ??
-        range(word.end, `${path}.end`, word.start as number, Infinity, true)
-    })) ??
+    optional(value.motionPath, field + '.motionPath', (v, f) => pathIssue(v, f, false)) ??
+    optional(value.words, field + '.words', wordsIssue) ??
     optional(value.animIn, `${field}.animIn`, (v, f) => oneOf(v, f, ['none', 'fade', 'pop', 'slide-up', 'typewriter', 'reel-title'])) ??
     optional(value.animOut, `${field}.animOut`, (v, f) => oneOf(v, f, ['none', 'fade', 'pop', 'slide-down'])) ??
     optional(value.animInDuration, `${field}.animInDuration`, (v, f) => range(v, f, 0)) ??
     optional(value.animOutDuration, `${field}.animOutDuration`, (v, f) => range(v, f, 0))
 }
 
-function clipIssue(clip: unknown, field: string, kind: unknown, assetsById: Map<unknown, ProjectDocument['assets'][number]>): Issue {
+export function clipIssue(clip: unknown, field: string, kind: unknown, assetsById: Map<unknown, ProjectDocument['assets'][number]>): Issue {
   if (typeof clip !== 'object' || clip === null) return validationIssue(field, 'an object', clip)
   const value = clip as Record<string, unknown>
   const visualField = kind === 'video' ? undefined : ['crop', 'color', 'freezeFrame'].find(key => value[key] !== undefined)

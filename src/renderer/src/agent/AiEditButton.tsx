@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { EditPlan, EditVariant, EditVariantId } from '@shared/agent/edit-planner'
 import { Badge, Button, Dialog, Field, IconButton, Input, Select } from '@renderer/ui'
 import { IconEdicionIA } from '@renderer/ui/icons'
+import { useEditorStore } from '@renderer/store/editor-store'
 
 interface AgentJob {
   id: string
@@ -29,7 +30,7 @@ interface WorkflowResult {
 
 interface ApplyResult {
   ok: boolean
-  duration: number
+  sequenceDuration: number
   diff?: { clipsRemoved?: string[]; durationDelta?: number }
   verification?: { issues?: unknown[] }
 }
@@ -58,6 +59,8 @@ function VariantCard({
   apply: () => void
 }) {
   const name = VARIANT_NAMES[variant.id]
+  const empty = !variant.keptRanges.length
+  const reason = empty ? 'Sin fragmentos para conservar. Genera otra propuesta antes de editar.' : undefined
   return (
     <article aria-label={name} className="flex min-w-0 flex-col rounded-lg border border-line bg-bg2 p-3">
       <div className="flex items-start justify-between gap-3">
@@ -79,13 +82,14 @@ function VariantCard({
           size="sm"
           variant="ghost"
           onClick={check}
-          disabled={checking || applying}
+          disabled={empty || checking || applying}
+          disabledReason={reason}
           tooltip="Lo prueba sin cambiar el proyecto"
           aria-label={`Comprobar ${name}`}
         >
           {checking ? 'Comprobando…' : 'Comprobar'}
         </Button>
-        <Button size="sm" onClick={apply} disabled={checking || applying} aria-label={`Aplicar ${name}`} className="text-ia">
+        <Button size="sm" onClick={apply} disabled={empty || checking || applying} disabledReason={reason} aria-label={`Aplicar ${name}`} className="text-ia">
           {applying ? 'Aplicando…' : 'Aplicar'}
         </Button>
       </div>
@@ -99,6 +103,7 @@ function VariantCard({
  * the foot of the Revisión panel; `icon` is the compact one.
  */
 export function AiEditButton({ variant = 'icon' }: { variant?: 'icon' | 'panel' }) {
+  const nested = useEditorStore(state => state.activeSequenceId !== null)
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState<'tiktok' | 'longform'>('tiktok')
   const [aspectRatio, setAspectRatio] = useState<'9:16' | '16:9'>('9:16')
@@ -123,7 +128,9 @@ export function AiEditButton({ variant = 'icon' }: { variant?: 'icon' | 'panel' 
   const start = async (): Promise<void> => {
     setNotice(null)
     try {
-      const response = await window.api.startAiEdit({ mode, aspectRatio, targetDuration, quality, transcribe, language: 'es' })
+      const { canvas } = useEditorStore.getState().doc
+      const format = nested ? (canvas.width < canvas.height ? '9:16' : '16:9') : aspectRatio
+      const response = await window.api.startAiEdit({ mode, aspectRatio: format, targetDuration, quality, transcribe, language: 'es' })
       setJob(asJob(response))
     } catch (error) {
       setNotice(error instanceof Error ? error.message : String(error))
@@ -142,17 +149,17 @@ export function AiEditButton({ variant = 'icon' }: { variant?: 'icon' | 'panel' 
         variantId,
         expectedRevision: result.revision,
         includeHook: false,
-        reframe: true,
+        reframe: !result.plan.sequenceId,
         dryRun
       })) as ApplyResult
       if (dryRun) {
         setNotice(
           applied.ok
-            ? `Comprobación correcta · ${Math.round(applied.duration)} s · ${applied.verification?.issues?.length ?? 0} avisos`
+            ? `Comprobación correcta · ${Math.round(applied.sequenceDuration)} s · ${applied.verification?.issues?.length ?? 0} avisos`
             : 'Hay que revisar esta propuesta antes de aplicarla.'
         )
       } else {
-        setNotice(`Aplicada como un solo paso de deshacer · ${Math.round(applied.duration)} s`)
+        setNotice(`Aplicada como un solo paso de deshacer · ${Math.round(applied.sequenceDuration)} s`)
         setOpen(false)
       }
     } catch (error) {
@@ -222,7 +229,9 @@ export function AiEditButton({ variant = 'icon' }: { variant?: 'icon' | 'panel' 
         open={open}
         onClose={() => setOpen(false)}
         title="Proponer edición con IA"
-        description="Analiza escenas, audio y voz, y propone tres ediciones que se pueden deshacer."
+        description={nested
+          ? 'Propone tres ediciones de esta secuencia. Se conserva el formato de imagen del proyecto.'
+          : 'Analiza escenas, audio y voz, y propone tres ediciones que se pueden deshacer.'}
         size="lg"
         dismissible={!running}
         footer={footer}
@@ -239,7 +248,8 @@ export function AiEditButton({ variant = 'icon' }: { variant?: 'icon' | 'panel' 
             </Field>
             <Field label="Formato de imagen">
               {(p) => (
-                <Select {...p} value={aspectRatio} disabled={running} onChange={(event) => setAspectRatio(event.target.value as '9:16' | '16:9')}>
+                <Select {...p} value={nested ? 'project' : aspectRatio} disabled={running || nested} onChange={(event) => setAspectRatio(event.target.value as '9:16' | '16:9')}>
+                  {nested && <option value="project">Del proyecto</option>}
                   <option value="9:16">9:16 vertical</option>
                   <option value="16:9">16:9 horizontal</option>
                 </Select>

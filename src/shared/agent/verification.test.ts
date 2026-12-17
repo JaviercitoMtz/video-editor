@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ProjectDocument, TextClip } from '../types/document'
+import { titleTemplateFields } from '../subtitles/title-templates'
 import { verifyDocument, verifyDocumentChange } from './verification'
 
 const style: TextClip['style'] = {
@@ -78,6 +79,46 @@ describe('document verification', () => {
       'audio.clipping_risk',
       'subtitle.outside_canvas'
     ]))
+  })
+
+  it('checks the left and right edges of a title using its alignment', () => {
+    const doc = validDoc()
+    const clip = doc.tracks.find(t => t.kind === 'text')!.clips[0]
+    clip.text = 'Julia Flores · Dirección'
+    clip.style = titleTemplateFields('lower-third', doc.canvas)!.style
+    const outside = () => verifyDocument(doc).issues.some(i => i.code === 'subtitle.outside_canvas')
+    expect(outside()).toBe(false)
+    clip.style = { ...clip.style, align: 'right' }
+    expect(outside()).toBe(true)
+    clip.style.x = 0.92
+    expect(outside()).toBe(false)
+    clip.style.align = 'left'
+    expect(outside()).toBe(true)
+  })
+
+  it('reports only the first outside path point, ignoring the unmoved base and unused points', () => {
+    const doc = validDoc()
+    const clip = doc.tracks.find(t => t.kind === 'text')!.clips[0]
+    clip.style = { ...style, x: 0 }
+    clip.motionPath = [{ t: 0, dx: 0.5, dy: 0 }, { t: 0.3, dx: 0.99, dy: 0 }, { t: 1, dx: 0.25, dy: 0 }]
+    const outside = () => verifyDocument(doc).issues.filter(i => i.code === 'subtitle.outside_canvas')
+    expect(outside()).toMatchObject([{ timestamp: 1.3, details: { x: 0.99 } }])
+    clip.motionPath[1].t = 2
+    clip.motionPath.pop()
+    expect(outside()).toEqual([])
+  })
+
+  it('measures explicit lines and automatic wrapping near the bottom edge', () => {
+    const doc = validDoc()
+    const clip = doc.tracks.find(t => t.kind === 'text')!.clips[0]
+    const outside = () => verifyDocument(doc).issues.some(i => i.code === 'subtitle.outside_canvas')
+    clip.style = { ...style, y: 0.94 }
+    expect(outside()).toBe(false)
+    clip.text = 'Uno\nDos'
+    expect(outside()).toBe(true)
+    clip.text = 'Uno dos'
+    clip.style.maxWidth = 0.12
+    expect(outside()).toBe(true)
   })
 
   it('accepts explicit filesystem availability evidence', () => {

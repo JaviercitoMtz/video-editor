@@ -1,7 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import { multicamSyncApi } from './multicam-sync'
+import { motionTrackingApi } from './motion-tracking'
 import type { Asset, CanvasSpec, ProjectDocument, TextClip } from '@shared/types/document'
+import type { SubtitleFormat } from '@shared/subtitles/files'
 import type { PreviousReel } from '@shared/reel/convert'
 import type { ReelNotice } from '@shared/reel/reel'
+import type { ReferenceRequest, ReferenceResult } from '@shared/types/reference-preview'
 
 export type ExportResult =
   | { canceled: true }
@@ -28,6 +32,8 @@ export interface ExportProgressUpdate {
 }
 
 const api = {
+  ...multicamSyncApi,
+  ...motionTrackingApi,
   cacheInfo: (): Promise<{ usedGiB: number; budgetGiB: number; freeGiB: number; path: string }> => ipcRenderer.invoke('system:cache'),
   clearAnalysisCache: (): Promise<{ usedGiB: number; budgetGiB: number; freeGiB: number; path: string }> => ipcRenderer.invoke('system:clearAnalysisCache'),
   hardwareProfile: (mode?: 'balanced' | 'performance'): Promise<import('@shared/types/resources').HardwareProfile> => ipcRenderer.invoke('system:hardware', mode),
@@ -49,6 +55,15 @@ const api = {
     ipcRenderer.invoke('media:exists', filePaths),
   pickMedia: (): Promise<Asset[]> => ipcRenderer.invoke('media:pick'),
   pickLut: (): Promise<string | null> => ipcRenderer.invoke('media:pickLut'),
+  previewCube: (path: string): Promise<string | null> => ipcRenderer.invoke('reference:cube', path),
+  renderReference: (doc: ProjectDocument, request: ReferenceRequest): Promise<ReferenceResult> =>
+    ipcRenderer.invoke('reference:run', doc, request),
+  cancelReference: (id: string): Promise<void> => ipcRenderer.invoke('reference:cancel', id),
+  onReferenceProgress: (cb: (id: string, fraction: number, detail?: string) => void): (() => void) => {
+    const handler = (_: unknown, id: string, fraction: number, detail?: string): void => cb(id, fraction, detail)
+    ipcRenderer.on('reference:progress', handler)
+    return () => ipcRenderer.removeListener('reference:progress', handler)
+  },
   exportVideo: async (doc: ProjectDocument, settings?: ExportSettings, onDestinationConfirmed?: () => void): Promise<ExportResult> => {
     const channel = 'export:destination-confirmed'
     const confirm = (): void => onDestinationConfirmed?.()
@@ -74,6 +89,8 @@ const api = {
     ipcRenderer.on('export:progress', handler)
     return () => ipcRenderer.removeListener('export:progress', handler)
   },
+  saveSubtitles: (format: SubtitleFormat, content: string): Promise<SaveResult> =>
+    ipcRenderer.invoke('subtitles:save', format, content),
   saveProject: (doc: ProjectDocument): Promise<SaveResult> =>
     ipcRenderer.invoke('project:save', doc),
   saveProjectTo: (doc: ProjectDocument, path: string): Promise<{ ok: true; path: string }> =>

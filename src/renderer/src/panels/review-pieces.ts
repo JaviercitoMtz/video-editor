@@ -1,5 +1,6 @@
 import type { AnyClip, ClipOrigin, ProjectDocument, Track } from '@shared/types/document'
 import { clipTimelineEnd } from '@shared/document/ops'
+import { isCaption } from '@shared/subtitles/files'
 import { EFFECT_NAMES } from '@renderer/timeline/effect-names'
 import { agentState, type AgentState } from './ClipActions'
 
@@ -67,7 +68,7 @@ export function reviewPieces(doc: ProjectDocument): ReviewPiece[] {
       let kind: PieceKind
       let name: string
       if ('text' in clip) {
-        kind = clip.source === 'transcription' || origin.label === 'Subtítulos' ? 'subtitle' : 'text'
+        kind = isCaption(clip) || origin.label === 'Subtítulos' ? 'subtitle' : 'text'
         name = clip.text.trim()
       } else if ('effect' in clip && clip.effect && track.kind === 'effect') {
         kind = clip.effect.region ? 'censure' : 'effect'

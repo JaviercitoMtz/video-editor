@@ -5,6 +5,7 @@ import { FONTS } from '@renderer/subtitles/text-defaults'
 import { findTextPreset, TEXT_PRESETS } from '@renderer/subtitles/text-presets'
 import { mergeTextStyle, requestedFontWeight } from '@shared/subtitles/text-style'
 import { Field, Input, Segmented, Select, controlClass } from '@renderer/ui'
+import { TextMotionControls } from './TextMotionControls'
 import { IconAjustesRapidos, IconColor, IconMovimiento, IconTexto, IconTransicion } from '@renderer/ui/icons'
 import { KaraokeWordEditor } from './KaraokeWordEditor'
 import { PreviewNote } from './PreviewNote'
@@ -99,6 +100,7 @@ export function TextoTab({ clip, locked }: TextTabProps) {
               onChange={(event) => updateClip(clip.id, { source: event.target.value as TextClip['source'] })}
             >
               <option value="manual">Manual</option>
+              <option value="subtitle">Subtítulo fijo</option>
               <option value="transcription">Transcripción</option>
               <option value="agent">Agente</option>
             </Select>
@@ -313,6 +315,7 @@ export function AnimacionTab({ clip, locked }: TextTabProps) {
       </Section>
 
       <Section title="Posición" icon={IconMovimiento}>
+        <TextMotionControls clip={clip} />
         <Slider label="Posición X" value={s.x} min={0} max={1} step={0.01} display={`${Math.round(s.x * 100)} %`} onChange={(x) => setStyle({ x })} />
         <Slider label="Posición Y" value={s.y} min={0} max={1} step={0.01} display={`${Math.round(s.y * 100)} %`} onChange={(y) => setStyle({ y })} />
       </Section>

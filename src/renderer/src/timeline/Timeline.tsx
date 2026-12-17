@@ -15,7 +15,7 @@ import { timelineLanes } from './track-names'
 import { mediaTarget, nearestMediaLane } from './media-target'
 import { buildClipNavigation, navigateClip, tabStopClip, type ClipMove } from './clip-navigation'
 import { announce, clipCount } from '@renderer/app/announcements'
-import { APP_ACTION_EVENT } from '@renderer/app/editor-events'
+import { APP_ACTION_EVENT, runAppAction } from '@renderer/app/editor-events'
 import { requestRegionFocus } from '@renderer/app/regions'
 import { Button, IconButton, Toolbar, ToolbarSeparator } from '@renderer/ui'
 import {
@@ -451,7 +451,10 @@ export function Timeline() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedClipId) {
         e.preventDefault()
         st.copy(selectedClipId)
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+      } else if ((e.ctrlKey || e.metaKey) && e.altKey && !e.shiftKey && e.code === 'KeyV') {
+        e.preventDefault()
+        if (!e.repeat) runAppAction('pegar-atributos')
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v') {
         e.preventDefault()
         st.paste()
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && selectedClipId) {

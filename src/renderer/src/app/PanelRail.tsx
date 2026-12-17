@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, type KeyboardEvent } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { agentState } from '@renderer/panels/ClipActions'
@@ -32,9 +32,47 @@ function usePendingCount(): number {
 }
 
 /**
+ * How tall each tab is. The rail shares the central row with the panel, which
+ * shrinks when the timeline grows (up to 65 vh): at 1024×640 only ~170 px are
+ * left. Tabs give up their label, then height, before the rail scrolls.
+ */
+type RailDensity = 'full' | 'compact' | 'icons' | 'tight'
+const DENSITY: Record<RailDensity, { tab: number; gap: number; pad: number; className: string; icon: number }> = {
+  full: { tab: 52, gap: 4, pad: 16, className: 'h-[52px] gap-1', icon: 20 },
+  compact: { tab: 40, gap: 2, pad: 8, className: 'h-10 gap-0.5', icon: 18 },
+  icons: { tab: 32, gap: 2, pad: 8, className: 'h-8', icon: 20 },
+  tight: { tab: 24, gap: 2, pad: 4, className: 'h-6', icon: 16 }
+}
+const DENSITY_ORDER: RailDensity[] = ['full', 'compact', 'icons', 'tight']
+
+export function railDensity(height: number, tabs: number): RailDensity {
+  return (
+    DENSITY_ORDER.find((name) => {
+      const { tab, gap, pad } = DENSITY[name]
+      return tabs * tab + (tabs - 1) * gap + pad <= height
+    }) ?? 'tight'
+  )
+}
+
+function useRailDensity(element: HTMLElement | null): RailDensity {
+  const [density, setDensity] = useState<RailDensity>('full')
+  useLayoutEffect(() => {
+    if (!element) return
+    const update = (): void => setDensity(railDensity(element.clientHeight, PANEL_IDS.length))
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [element])
+  return density
+}
+
+/**
  * The 60 px rail: one vertical tab per panel (icon over label). Arrows move
  * and open; clicking the open panel's tab folds the panel. Alt+1…6 open each
- * one from anywhere (handled in Layout).
+ * one from anywhere (handled in Layout). When the central row is short the
+ * tabs compact (see DENSITY) and, as a last resort, the rail scrolls; the
+ * focused tab is always scrolled into view.
  */
 export function PanelRail({
   active,
@@ -48,6 +86,10 @@ export function PanelRail({
   const pending = usePendingCount()
   const pendingId = useId()
   const refs = useRef(new Map<PanelId, HTMLButtonElement | null>())
+  const [rail, setRail] = useState<HTMLDivElement | null>(null)
+  const density = useRailDensity(rail)
+  const { className: tabSize, icon: iconSize, gap, pad } = DENSITY[density]
+  const withLabel = density === 'full' || density === 'compact'
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     const index = PANEL_IDS.indexOf(active)
@@ -62,16 +104,24 @@ export function PanelRail({
     event.stopPropagation()
     const next = PANEL_IDS[targets[event.key]]
     onSelect(next, false)
-    refs.current.get(next)?.focus()
+    const tab = refs.current.get(next)
+    tab?.focus()
+    tab?.scrollIntoView({ block: 'nearest' })
   }
 
   return (
     <div
+      ref={setRail}
       role="tablist"
       aria-label="Riel de paneles"
       aria-orientation="vertical"
+      data-density={density}
       onKeyDown={onKeyDown}
-      className="flex w-[60px] shrink-0 flex-col items-stretch gap-1 border-r border-line bg-bg1 px-0.5 py-2"
+      onFocus={(event) => {
+        if (event.target !== event.currentTarget) event.target.scrollIntoView({ block: 'nearest' })
+      }}
+      style={{ gap, paddingTop: pad / 2, paddingBottom: pad / 2 }}
+      className="panel-rail flex min-h-0 w-[60px] shrink-0 flex-col items-stretch overflow-y-auto overflow-x-hidden border-r border-line bg-bg1 px-0.5"
     >
       {PANEL_IDS.map((id, index) => {
         const { label, icon: Icon } = PANELS[id]
@@ -94,16 +144,20 @@ export function PanelRail({
               tabIndex={id === active ? 0 : -1}
               onClick={() => onSelect(id, true)}
               className={cx(
-                'relative flex h-[52px] w-full flex-col items-center justify-center gap-1 rounded-md text-micro font-semibold outline-offset-[-2px]',
+                'relative flex w-full shrink-0 flex-col items-center justify-center rounded-md text-micro font-semibold outline-offset-[-2px]',
+                tabSize,
                 selected ? 'bg-acc/14 text-acc' : 'text-tx2 hover:bg-bg3 hover:text-tx1'
               )}
             >
-              <Icon size={20} aria-hidden="true" />
-              <span className="max-w-full truncate">{label}</span>
+              <Icon size={iconSize} aria-hidden="true" />
+              <span className={withLabel ? cx('max-w-full truncate', density === 'compact' && 'leading-none') : 'sr-only'}>{label}</span>
               {showCount && (
                 <span
                   aria-hidden="true"
-                  className="absolute right-1.5 top-1 min-w-5 rounded-full bg-ia px-1 text-center font-mono text-micro font-semibold leading-5 text-bg0"
+                  className={cx(
+                    'absolute rounded-full bg-ia text-center font-mono text-micro font-semibold text-bg0',
+                    density === 'tight' ? 'right-1 top-0 min-w-4 px-0.5 leading-4' : 'right-1.5 top-0.5 min-w-5 px-1 leading-5'
+                  )}
                 >
                   {pending > 99 ? '99+' : pending}
                 </span>

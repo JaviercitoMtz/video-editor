@@ -1,4 +1,5 @@
 import { pipeline, env } from '@huggingface/transformers'
+import { whisperModel } from '@shared/subtitles/whisper-models'
 
 // Always fetch the model from the hub (cached after first download).
 env.allowLocalModels = false
@@ -19,14 +20,14 @@ async function processRequest(event: MessageEvent): Promise<void> {
     requestId: number
     audio: Float32Array
     language?: string // ISO code ('es', 'en', …); undefined/'auto' = detect
-    model?: string // full hub id, e.g. 'onnx-community/whisper-large-v3-turbo'
+    model?: string // shorthand or full hub id, e.g. 'onnx-community/whisper-large-v3-turbo'
     device?: 'wasm' | 'webgpu'
   }
   try {
-    const wanted = model || 'onnx-community/whisper-tiny-ONNX'
+    const { id: wanted, fallback } = whisperModel(model)
     // Large models are only practical on the GPU; small ones default to WASM.
     const dev = device || (/large/.test(wanted) ? 'webgpu' : 'wasm')
-    const key = `${wanted}|${dev}`
+    const key = `${wanted}|${dev}|${fallback ?? ''}`
     if (!transcriber || currentKey !== key) {
       ctx.postMessage({ requestId, type: 'status', message: `Cargando ${wanted} en ${dev}…` })
       const progress_callback = (p: ProgressInfo): void => {
@@ -38,48 +39,56 @@ async function processRequest(event: MessageEvent): Promise<void> {
           })
         }
       }
-      if (dev === 'webgpu') {
-        // fp16 encoder is fastest but needs shader-f16; fall back to q4.
-        try {
-          transcriber = await pipeline('automatic-speech-recognition', wanted, {
-            device: 'webgpu',
-            dtype: { model: 'fp16', decoder_model_merged: 'q4' },
-            progress_callback
-          })
-        } catch {
-          transcriber = await pipeline('automatic-speech-recognition', wanted, {
-            device: 'webgpu',
-            dtype: { model: 'q4', decoder_model_merged: 'q4' },
-            progress_callback
-          })
+      const load = async (id: string): Promise<unknown> => {
+        if (dev === 'webgpu') {
+          // fp16 encoder is fastest but needs shader-f16; fall back to q4.
+          try {
+            return await pipeline('automatic-speech-recognition', id, {
+              device: 'webgpu',
+              dtype: { model: 'fp16', decoder_model_merged: 'q4' },
+              progress_callback
+            })
+          } catch {
+            return await pipeline('automatic-speech-recognition', id, {
+              device: 'webgpu',
+              dtype: { model: 'q4', decoder_model_merged: 'q4' },
+              progress_callback
+            })
+          }
+        } else {
+          try {
+            return await pipeline('automatic-speech-recognition', id, {
+              device: 'wasm',
+              // q8 uses QDQ graphs that currently fail in Electron's ORT build
+              // for Whisper decoder embeddings. int8 is larger but portable.
+              dtype: 'int8',
+              session_options: { graphOptimizationLevel: 'disabled' },
+              progress_callback
+            })
+          } catch {
+            // Some cached/legacy ONNX exports contain incomplete quantization
+            // scales. A larger fp32 session is slower, but keeps transcription
+            // functional instead of making the whole agent workflow fail.
+            ctx.postMessage({
+              requestId,
+              type: 'status',
+              message: 'No se pudo cargar el modelo cuantizado. Probando la versión fp32…'
+            })
+            return await pipeline('automatic-speech-recognition', id, {
+              device: 'wasm',
+              dtype: 'fp32',
+              session_options: { graphOptimizationLevel: 'disabled' },
+              progress_callback
+            })
+          }
         }
-      } else {
-        try {
-          transcriber = await pipeline('automatic-speech-recognition', wanted, {
-            device: 'wasm',
-            // q8 uses QDQ graphs that currently fail in Electron's ORT build
-            // for Whisper decoder embeddings. int8 is larger but portable.
-            dtype: 'int8',
-            session_options: { graphOptimizationLevel: 'disabled' },
-            progress_callback
-          })
-        } catch (quantizedError) {
-          // Some cached/legacy ONNX exports contain incomplete quantization
-          // scales. A larger fp32 session is slower, but keeps transcription
-          // functional instead of making the whole agent workflow fail.
-          ctx.postMessage({
-            requestId,
-            type: 'status',
-            message: 'El modelo cuantizado no es compatible; se reintenta en fp32…'
-          })
-          transcriber = await pipeline('automatic-speech-recognition', wanted, {
-            device: 'wasm',
-            dtype: 'fp32',
-            session_options: { graphOptimizationLevel: 'disabled' },
-            progress_callback
-          })
-          void quantizedError
-        }
+      }
+      try {
+        transcriber = await load(wanted)
+      } catch (error) {
+        if (!fallback) throw error
+        ctx.postMessage({ requestId, type: 'status', message: 'No se pudo cargar el modelo por palabra. Probando el modelo anterior…' })
+        transcriber = await load(fallback)
       }
       currentKey = key
     }

@@ -12,6 +12,8 @@ import {
   clipTimelineEnd,
   mergeTimeRanges,
   projectDuration,
+  projectSequenceView,
+  rangesKeepMaterial,
   type TimeRange
 } from '../document/ops'
 import { mergeTextStyle, migrateTextStyle } from '../subtitles/text-style'
@@ -47,6 +49,7 @@ export type MacroCommand =
   | { op: 'update'; clipId: string; patch: Partial<AnyClip> }
   | {
       op: 'addText'
+      source?: 'subtitle'
       text: string
       at: number
       duration: number
@@ -239,8 +242,10 @@ export function planMakeHighlightCut(
       remaining -= take
     }
   }
-  const kept = mergeTimeRanges(selected)
-  const ranges = complementRanges(kept, sourceStart, sourceEnd)
+  const selection = mergeTimeRanges(selected)
+  const kept = rangesKeepMaterial(doc, selection) ? selection : []
+  // An empty highlight search must not become a command to delete everything.
+  const ranges = kept.length ? complementRanges(kept, sourceStart, sourceEnd) : []
   const commands: MacroCommand[] = ranges.length ? [{ op: 'removeTimeRanges', ranges }] : []
   return basePlan('makeHighlightCut', doc, commands, {
     removedDuration: rangeDuration(ranges),
@@ -301,35 +306,39 @@ function cloneHookClip(
 export function planCreateHook(
   doc: ProjectDocument,
   hook: TimeRange,
-  options: { maxDuration?: number } = {}
+  options: { maxDuration?: number } = {},
+  sequenceId: string | null = null
 ): MacroPlan {
-  const duration = projectDuration(doc)
+  const view = projectSequenceView(doc, sequenceId)
+  const duration = projectDuration(view)
   const maxDuration = Math.max(0.1, options.maxDuration ?? 12)
   const start = Math.max(0, Math.min(duration, hook.start))
   const end = Math.max(start, Math.min(duration, hook.end, start + maxDuration))
-  if (end - start <= EPSILON) {
-    return basePlan('createHook', doc, [], { warnings: ['The hook range is empty or outside the timeline.'] })
+  if (end - start <= EPSILON || !rangesKeepMaterial(view, [{ start, end }])) {
+    return basePlan('createHook', view, [], { warnings: ['The hook range is empty or outside the timeline.'] })
   }
   const range = { start, end }
   const hookDuration = end - start
   const next = structuredClone(doc)
-  next.markers = next.markers?.map((marker) => ({ ...marker, time: marker.time + hookDuration }))
+  if (!sequenceId) next.markers = next.markers?.map((marker) => ({ ...marker, time: marker.time + hookDuration }))
   const usedIds = new Set(doc.tracks.flatMap((track) => track.clips.map((clip) => clip.id)))
   const linkIds = new Map<string, string>()
   const affected: string[] = []
   for (const track of next.tracks) {
     const originals = track.clips as AnyClip[]
-    const hooks = originals
+    const targets = sequenceId ? originals.filter(clip => clip.sequenceId === sequenceId) : originals
+    if (!targets.length) continue
+    const hooks = targets
       .map((clip) => cloneHookClip(clip, range, start, usedIds, linkIds))
       .filter((clip): clip is AnyClip => clip !== null)
-    for (const clip of originals) {
+    for (const clip of targets) {
       clip.start += hookDuration
       if ('end' in clip) clip.end += hookDuration
     }
     affected.push(...hooks.map((clip) => clip.id))
     ;(track as { clips: AnyClip[] }).clips = [...hooks, ...originals].sort((a, b) => a.start - b.start)
   }
-  return basePlan('createHook', doc, [{ op: 'replaceDoc', doc: next }], {
+  return basePlan('createHook', view, [{ op: 'replaceDoc', doc: next }], {
     addedDuration: hookDuration,
     affectedClipIds: affected,
     metadata: { hookRange: range, duplicatedDuration: hookDuration }
@@ -476,6 +485,7 @@ export function planCaptionSpeech(
     .sort((left, right) => left.start - right.start || left.end - right.end || left.text.localeCompare(right.text))
   const commands: MacroCommand[] = valid.map((segment) => ({
     op: 'addText',
+    source: 'subtitle',
     text: segment.text.trim(),
     at: segment.start,
     duration: segment.end - segment.start,

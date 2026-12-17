@@ -1,4 +1,5 @@
 import { ownerKept } from '../document/clip-origin'
+import { isCaption } from './files'
 import type { TimeRange } from '../document/ops'
 import type { ProjectDocument } from '../types/document'
 
@@ -18,10 +19,16 @@ function overlaps(ranges: TimeRange[], candidate: TimeRange): boolean {
 export function regenerateSubtitles<T extends TimeRange>(
   doc: ProjectDocument, sequenceId: string | null, segments: T[], replace: boolean
 ) {
-  const captions = doc.tracks.flatMap(track => track.kind === 'text'
-    ? track.clips.filter(clip => clip.source === 'transcription' && (clip.sequenceId ?? null) === sequenceId)
-    : [])
-  const protectedCaptions = captions.filter(ownerKept)
+  const protectedCaptions: TimeRange[] = []
+  const removeIds: string[] = []
+  for (const track of doc.tracks) {
+    if (track.kind !== 'text') continue
+    for (const clip of track.clips) {
+      if (!isCaption(clip) || (clip.sequenceId ?? null) !== sequenceId) continue
+      if (track.locked || clip.source === 'subtitle' || ownerKept(clip)) protectedCaptions.push(clip)
+      else if (replace && segments.length) removeIds.push(clip.id)
+    }
+  }
   const protectedRanges: TimeRange[] = []
   for (const { start, end } of protectedCaptions.sort((a, b) => a.start - b.start)) {
     const last = protectedRanges.at(-1)
@@ -30,7 +37,7 @@ export function regenerateSubtitles<T extends TimeRange>(
   }
   return {
     preserved: protectedCaptions.length,
-    removeIds: replace && segments.length > 0 ? captions.filter(clip => !ownerKept(clip)).map(clip => clip.id) : [],
+    removeIds,
     additions: segments.filter(segment => !overlaps(protectedRanges, segment))
   }
 }

@@ -1,10 +1,12 @@
 import { useId } from 'react'
 import type { CensorshipRegion, EffectClip } from '@shared/types/document'
+import { editRegion, freezeRegion, regionAt, removeRegionPoint } from '@shared/document/motion-path'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { Button, Field, Select } from '@renderer/ui'
 import { IconCensura, IconDibujarZona, IconIrAlInicio, IconTiempo } from '@renderer/ui/icons'
 import { useRegionDraw } from '@renderer/player/region-draw'
 import { PreviewNote } from './PreviewNote'
+import { MotionButton } from './MotionTracking'
 import { NumberField, Row, Section, TabBody } from './properties-kit'
 
 const RECT_FIELDS = [
@@ -17,7 +19,11 @@ const RECT_FIELDS = [
 /** Pestaña «Zona» de una censura: mode, rectangle and timing. */
 export function CensorshipEditor({ clip, locked }: { clip: EffectClip; locked: boolean }) {
   const update = useEditorStore(s => s.updateClipCoalesced)
+  const apply = useEditorStore(s => s.updateClip)
   const setPlayhead = useEditorStore(s => s.setPlayhead)
+  const setPlaying = useEditorStore(s => s.setPlaying)
+  const playhead = useEditorStore(s => s.playhead)
+  const fps = useEditorStore(s => s.doc.canvas.fps)
   const note = useId()
   const drawHelp = useId()
   const lockNote = useId()
@@ -31,12 +37,26 @@ export function CensorshipEditor({ clip, locked }: { clip: EffectClip; locked: b
     if (playhead < clip.start || playhead >= clip.end) setPlayhead(clip.start)
     draw.start(clip.id)
   }
-  const region = clip.effect.region!
+  const base = clip.effect.region!
+  const time = Math.max(0, Math.min(playhead, clip.end - 1 / fps) - clip.start)
+  const region = regionAt(base, time)
+  const keys = base.keyframes ?? []
+  const tolerance = 0.5 / fps
+  const here = keys.find(k => Math.abs(k.t - time) <= tolerance)
+  const previous = keys.filter(k => k.t < time - tolerance).at(-1)
+  const nextPoint = keys.find(k => k.t > time + tolerance && k.t < clip.end - clip.start)
+  const jump = (t: number) => { setPlaying(false); setPlayhead(clip.start + t) }
+  const changePoints = (next: CensorshipRegion) => {
+    jump(time)
+    apply(clip.id, { effect: { ...clip.effect, region: next } })
+  }
   const approximate = region.mode === 'blur'
   const setRegion = (patch: Partial<CensorshipRegion>) => {
-    const next = { ...region, ...patch }
-    next.x = Math.min(next.x, 1 - next.width)
-    next.y = Math.min(next.y, 1 - next.height)
+    const bounds = { ...region, ...patch }
+    bounds.x = Math.min(bounds.x, 1 - bounds.width)
+    bounds.y = Math.min(bounds.y, 1 - bounds.height)
+    const next = patch.mode || patch.shape ? { ...base, ...patch } : editRegion(base, time, bounds, fps)
+    if (keys.length) jump(time)
     update(clip.id, { effect: { ...clip.effect, region: next } }, `censorship.${Object.keys(patch)[0]}`)
   }
   return (
@@ -55,6 +75,15 @@ export function CensorshipEditor({ clip, locked }: { clip: EffectClip; locked: b
               >
                 <option value="pixelate">Pixelado</option>
                 <option value="blur">Desenfoque</option>
+              </Select>
+            )}
+          </Field>
+          <Field label="Forma de la zona">
+            {props => (
+              <Select {...props} size="sm" value={base.shape ?? 'rectangle'}
+                onChange={e => setRegion({ shape: e.target.value as CensorshipRegion['shape'] })}>
+                <option value="rectangle">Rectángulo</option>
+                <option value="ellipse">Elipse</option>
               </Select>
             )}
           </Field>
@@ -91,6 +120,32 @@ export function CensorshipEditor({ clip, locked }: { clip: EffectClip; locked: b
           </Row>
         </fieldset>
       </Section>
+      <Section title="Movimiento de la zona" icon={IconDibujarZona}>
+        <MotionButton clipId={clip.id} />
+        <p className="text-label text-tx3">
+          {keys.length
+            ? 'Mueve el cabezal y ajusta la zona. El editor interpola la posición y el tamaño entre puntos.'
+            : 'Fija un punto para animar la zona. Después mueve el cabezal y arrastra la zona en el visor.'}
+        </p>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button size="sm" disabled={locked} disabledReason="La pista está bloqueada"
+            onClick={() => changePoints(here ? removeRegionPoint(base, time, fps) : editRegion(base, time, region, fps, true))}>
+            {here ? 'Quitar punto de zona' : 'Fijar punto de zona'}
+          </Button>
+          <span className="font-mono text-label text-tx2">{time.toFixed(2)} s · {keys.length} {keys.length === 1 ? 'punto' : 'puntos'}</span>
+        </div>
+        {keys.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            <Button size="sm" disabled={!previous} disabledReason="No hay un punto anterior"
+              onClick={() => previous && jump(previous.t)}>Punto anterior</Button>
+            <Button size="sm" disabled={!nextPoint} disabledReason="No hay otro punto en el tramo"
+              onClick={() => nextPoint && jump(nextPoint.t)}>Punto siguiente</Button>
+            <Button size="sm" variant="ghost" disabled={locked} disabledReason="La pista está bloqueada"
+              tooltip="Quitar los puntos y conservar la zona de este cuadro"
+              onClick={() => changePoints(freezeRegion(base, time))}>Dejar zona fija</Button>
+          </div>
+        )}
+      </Section>
       <Section title="Tiempo" icon={IconTiempo}>
         <fieldset disabled={locked} aria-describedby={lockDescription} className="space-y-2.5">
           <Row>
@@ -114,7 +169,7 @@ export function CensorshipEditor({ clip, locked }: { clip: EffectClip; locked: b
         </fieldset>
         <Button size="sm" icon={IconIrAlInicio} onClick={() => setPlayhead(clip.start)}>Ver inicio de censura</Button>
         <p className="text-label text-tx3">
-          Rectángulo fijo sobre el video compuesto. Añade varias censuras para cubrir más zonas.
+          La zona cubre el video compuesto. Añade varias censuras para cubrir más zonas.
           Los títulos y subtítulos se dibujan encima. Revisa todo el tramo si el sujeto se mueve.
         </p>
       </Section>

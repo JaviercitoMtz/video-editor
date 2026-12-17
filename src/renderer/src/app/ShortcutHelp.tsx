@@ -46,6 +46,7 @@ export const SHORTCUT_GROUPS: Group[] = [
       { action: 'Borrar y cerrar hueco', keys: ['Mayús+Supr'] },
       { action: 'Duplicar el clip', keys: ['Ctrl+D'] },
       { action: 'Copiar o pegar el clip', keys: ['Ctrl+C', 'Ctrl+V'] },
+      { action: 'Pegar atributos del clip copiado', keys: ['Ctrl+Alt+V'] },
       { action: 'Agrupar o desagrupar clips', keys: ['Ctrl+G', 'Ctrl+Mayús+G'] },
       { action: 'Añadir un marcador', keys: ['M'] },
       { action: 'Deshacer', keys: ['Ctrl+Z'] },

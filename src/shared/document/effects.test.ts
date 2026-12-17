@@ -4,7 +4,6 @@ import {
   effectExprs,
   samplePixelEffect,
   pixelEffectFilter,
-  pixelEffectFilters,
   isPixelEffect,
   DEFAULT_FREQ,
   sampleEffectIntensity
@@ -69,12 +68,12 @@ describe('procedural effects', () => {
 
   it('builds complete pixel-effect filters with enable windows', () => {
     expect(pixelEffectFilter({ type: 'blur', intensity: 1 }, 1, 3, H)).toBe(
-      "gblur=sigma=12:enable='between(t,1,3)'"
+      "gblur=sigma=12:enable='gte(t,1)*lt(t,3)'"
     )
     expect(pixelEffectFilter({ type: 'glitch', intensity: 1 }, 0, 2, H)).toBe(
-      "rgbashift=rh=22:bh=-22:enable='between(t,0,2)'"
+      "rgbashift=rh=-22:gh=22:bh=22:enable='gte(t,0)*lt(t,2)'"
     )
-    expect(pixelEffectFilter({ type: 'flash' }, 2, 4, H)).toContain('max(0,1-(t-2)/0.3)')
+    expect(pixelEffectFilter({ type: 'flash' }, 2, 4, H)).toContain('1-(T-2)/0.3)')
     expect(pixelEffectFilter({ type: 'shake' }, 0, 1, H)).toBeNull()
   })
 
@@ -105,8 +104,25 @@ describe('procedural effects', () => {
     expect(expr).toContain('(0.8)*(t-0)/2')
   })
 
-  it('bakes pixel intensity animation into bounded export slices', () => {
-    const filters = pixelEffectFilters(
+  it.each(['grayscale', 'sepia', 'invert'] as const)('samples %s as a native CSS filter', type => {
+    expect(isPixelEffect(type)).toBe(true)
+    expect(samplePixelEffect({ type }, 0, H).colorFilter).toBe(`${type}(1)`)
+    expect(pixelEffectFilter({ type }, 0, 1, H)).toBe(pixelEffectFilter({ type, intensity: 1 }, 0, 1, H))
+    const effect = { type, intensityKeyframes: [{ t: 0, value: 0 }, { t: 1, value: 1 }] }
+    expect(samplePixelEffect(effect, 0, H).colorFilter).toBeUndefined()
+    expect(samplePixelEffect(effect, 0.25, H).colorFilter).toBe(`${type}(0.25)`)
+    expect(samplePixelEffect(effect, 1, H).colorFilter).toBe(`${type}(1)`)
+    expect(pixelEffectFilter({ type, intensity: 0 }, 0, 1, H)).toBeNull()
+  })
+
+  it('leaves glitch at zero neutral even on a small canvas', () => {
+    const effect = { type: 'glitch' as const, intensity: 0 }
+    expect(samplePixelEffect(effect, 0, 270).glitchShift).toBe(0)
+    expect(pixelEffectFilter(effect, 0, 1, 270)).toBeNull()
+  })
+
+  it('animates both blur axes with one filter and a half-open window', () => {
+    const filter = pixelEffectFilter(
       {
         type: 'blur',
         intensityKeyframes: [
@@ -118,8 +134,8 @@ describe('procedural effects', () => {
       3,
       H
     )
-    expect(filters).toHaveLength(12)
-    expect(filters[0]).toContain("between(t,2,")
-    expect(filters.at(-1)).toContain(',3)')
+    expect(filter).toContain('[expr] gblur@fx0 sigma ')
+    expect(filter).toContain('[expr] gblur@fx0 sigmaV ')
+    expect(filter).toContain("gblur@fx0=enable='gte(t,2)*lt(t,3)'")
   })
 })

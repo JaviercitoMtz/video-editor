@@ -2,7 +2,14 @@ import type { LucideIcon } from 'lucide-react'
 import type { AnyClip, ProjectDocument } from '@shared/types/document'
 import { clipTimelineEnd, findClip, projectDuration, projectSequenceView } from '@shared/document/ops'
 import { useEditorStore, type TimelineTool } from '@renderer/store/editor-store'
-import { addTextAtPlayhead, addTextDisabledReason } from './add-text'
+import { addTextAtPlayhead, addTextDisabledReason, addTitleAtPlayhead } from './add-text'
+import { TITLE_TEMPLATES } from '@shared/subtitles/title-templates'
+import { EFFECTS } from '@shared/document/effects'
+import { effectMeta } from '@renderer/panels/effects-catalog'
+import { openTranscriptEditor } from '@renderer/subtitles/transcript-events'
+import { openReferencePreview } from '@renderer/player/reference-preview-events'
+import { trackingTarget } from '@shared/document/motion-tracking'
+import { announce } from './announcements'
 import {
   IconAbrir, IconAbrirReel, IconAcercar, IconAgrupar, IconAjustar, IconAjustes, IconAlejar, IconAtajos,
   IconAudio, IconBorrar, IconBorrarCerrarHueco, IconCopiar, IconCuchilla, IconDesagrupar, IconDeslizarContenido,
@@ -11,7 +18,7 @@ import {
   IconPegar, IconRecortarFin, IconRecortarInicio, IconRecuperar, IconRehacer, IconReproducir, IconRevision,
   IconRodarCorte, IconSalida, IconSeleccionar, IconSubtitulo, IconTexto, IconTextos
 } from '@renderer/ui/icons'
-import { openAudioTab, openPanel, runAppAction, type PanelId } from './editor-events'
+import { openAudioTab, openPanel, openTextTab, runAppAction, type PanelId } from './editor-events'
 
 /** What an action needs to know to say whether it can run now. */
 export interface ActionContext {
@@ -60,7 +67,7 @@ export function actionContext(st: Pick<EditorState,
 /** `true` when the action can run, or the reason why not («Selecciona un clip»). */
 export type Availability = true | string
 
-export type ActionGroup = 'Edición' | 'Reproducción' | 'Línea de tiempo' | 'Textos y audio' | 'Archivo' | 'Paneles' | 'Ayuda'
+export type ActionGroup = 'Edición' | 'Reproducción' | 'Línea de tiempo' | 'Textos y audio' | 'Efectos' | 'Archivo' | 'Paneles' | 'Ayuda'
 
 export interface EditorAction {
   id: string
@@ -163,6 +170,12 @@ export const ACTIONS: readonly EditorAction[] = [
     palabras: ['paste', 'portapapeles'],
     disponible: (c) => (c.hasClipboard ? true : 'Copia un clip primero'),
     ejecutar: () => st().paste()
+  },
+  {
+    id: 'pegar-atributos', nombre: 'Pegar atributos…', grupo: 'Edición', icono: IconPegar, atajo: 'Ctrl+Alt+V',
+    palabras: ['copiar estilo', 'igualar color', 'encuadre', 'paste attributes', 'aplicar ajustes', 'copiar efectos'],
+    disponible: c => c.hasClipboard ? needsClip(c) : 'Copia el clip de origen con Ctrl+C',
+    ejecutar: () => runAppAction('pegar-atributos')
   },
   {
     id: 'borrar', nombre: 'Borrar', grupo: 'Edición', icono: IconBorrar, atajo: 'Supr',
@@ -283,16 +296,80 @@ export const ACTIONS: readonly EditorAction[] = [
     disponible: (c) => addTextDisabledReason(c.doc.tracks) ?? true,
     ejecutar: addTextAtPlayhead
   },
+  ...TITLE_TEMPLATES.map((template): EditorAction => ({
+    id: 'titulo-' + template.id, nombre: 'Añadir ' + template.name, grupo: 'Textos y audio', icono: IconTexto,
+    palabras: ['plantilla', 'titulo', 'rotulo', template.id, template.description],
+    disponible: (c) => addTextDisabledReason(c.doc.tracks) ?? true,
+    ejecutar: () => addTitleAtPlayhead(template.id)
+  })),
+  {
+    id: 'importar-subtitulos', nombre: 'Importar subtítulos', grupo: 'Textos y audio', icono: IconAbrir,
+    palabras: ['abrir', 'cargar', 'archivo', 'srt', 'vtt', 'webvtt', 'captions'],
+    ejecutar: () => runAppAction('importar-subtitulos')
+  },
+  {
+    id: 'exportar-subtitulos', nombre: 'Exportar subtítulos', grupo: 'Textos y audio', icono: IconGuardar,
+    palabras: ['guardar', 'archivo', 'srt', 'vtt', 'webvtt', 'captions'],
+    ejecutar: () => runAppAction('exportar-subtitulos')
+  },
   {
     id: 'subtitulos-automaticos', nombre: 'Subtítulos automáticos', grupo: 'Textos y audio', icono: IconSubtitulo,
     palabras: ['transcribir', 'transcripcion', 'captions', 'subtitular', 'whisper', 'generar subtitulos'],
-    ejecutar: () => openPanel('textos')
+    ejecutar: () => openTextTab('subtitulos')
+  },
+  {
+    id: 'editar-transcripcion', nombre: 'Editar por transcripción', grupo: 'Edición', icono: IconSubtitulo,
+    palabras: ['entrevista', 'cortar palabras', 'borrar frase', 'escuchar empalme', 'transcript'],
+    ejecutar: openTranscriptEditor
+  },
+  {
+    id: 'monitor-multicamara', nombre: 'Abrir monitor multicámara', grupo: 'Paneles', icono: IconEstructura,
+    palabras: ['multicam', 'sincronizar cámaras por audio', 'ángulos', 'cambiar toma'],
+    ejecutar: () => {
+      openPanel('estructura')
+      requestAnimationFrame(() => document.getElementById('multicam-monitor')?.focus())
+    }
+  },
+  {
+    id: 'seguir-sujeto', nombre: 'Seguir sujeto', grupo: 'Efectos', icono: IconEfectos,
+    palabras: ['tracking', 'rastrear', 'seguir objeto', 'anclar texto', 'animar máscara', 'censura en movimiento'],
+    disponible: c => {
+      if (!c.selectedClip) return 'Selecciona un texto, una zona o un gráfico superpuesto'
+      const target = trackingTarget(c.doc, c.selectedClip.id, c.activeSequenceId)
+      return 'error' in target ? target.error : true
+    },
+    ejecutar: () => runAppAction('seguir-sujeto')
+  },
+  {
+    id: 'probar-mp4', nombre: 'Probar MP4', grupo: 'Reproducción', icono: IconReproducir,
+    palabras: ['prueba de exportación', 'vista previa real', 'LUT', 'estabilización', 'normalización de audio'],
+    disponible: needsContent('Añade un clip para probar la exportación'),
+    ejecutar: openReferencePreview
+  },
+  {
+    id: 'lista-textos', nombre: 'Ver lista de textos', grupo: 'Textos y audio', icono: IconTextos,
+    palabras: ['subtitulos', 'filtrar', 'edicion en lote', 'editar textos', 'buscar titulos'],
+    ejecutar: () => openTextTab('lista')
+  },
+  {
+    id: 'plantillas-titulos', nombre: 'Ver plantillas de títulos', grupo: 'Textos y audio', icono: IconTextos,
+    palabras: ['rotulos', 'explorar', 'estilos', 'textos'],
+    ejecutar: () => openTextTab('titulos')
   },
   {
     id: 'quitar-silencios', nombre: 'Quitar silencios', grupo: 'Textos y audio', icono: IconBorrarCerrarHueco,
     palabras: ['pausas', 'silencio', 'dead air', 'huecos', 'cortar silencios'],
     ejecutar: () => openAudioTab('silencios')
   },
+
+  ...EFFECTS.map(({ type, label }): EditorAction => ({
+    id: 'efecto-' + type, nombre: 'Añadir ' + label + ' (1 s)', grupo: 'Efectos', icono: IconEfectos,
+    palabras: ['efecto', 'fx', type, effectMeta(type).keywords, effectMeta(type).description],
+    ejecutar: () => {
+      st().addEffect({ type }, st().playhead, 1)
+      announce('Se añadió ' + label + ' durante un segundo. Ajusta la duración y la intensidad en Propiedades.')
+    }
+  })),
 
   // Archivo
   {

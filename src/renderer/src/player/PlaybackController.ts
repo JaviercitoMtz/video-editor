@@ -8,19 +8,23 @@ import type {
   AudioProcessing
 } from '@shared/types/document'
 import { projectDuration, clipTimelineDuration, clipSpeed } from '@shared/document/ops'
-import { sampleEffect, samplePixelEffect, isPixelEffect, sampleEffectIntensity, VIGNETTE_RADII, VIGNETTE_STOPS } from '@shared/document/effects'
+import { compareTimelineEffects, sampleEffect, samplePixelEffect, isPixelEffect, sampleEffectIntensity, VIGNETTE_RADII, VIGNETTE_STOPS } from '@shared/document/effects'
 import { toMediaUrl } from './media-url'
 import { dbToGain, sampleScalarKeyframes } from '@shared/document/audio'
 import { censorshipPixels, censorshipStrength } from '@shared/document/censorship'
+import { regionAt } from '@shared/document/motion-path'
 import { videoGamma } from '@shared/document/color'
 import { visibleSubtitleLayers } from '@shared/subtitles/ass'
-import { clipFadeAlpha, textLayerLines, textLayerPose, videoLayerGeometry, visibleVideoLayers, visibleVideoTracks } from './program-layers'
+import { clipFadeAlpha, videoLayerGeometry, visibleVideoLayers, visibleVideoTracks } from './program-layers'
+import { drawTextLayer } from './draw-text-layer'
 import { PreviewGamma } from './preview-gamma'
+import { PreviewLut } from './preview-lut'
 
 interface Hooks {
   onAdvance: (playhead: number) => void
   onEnded: () => void
   onSourceReady?: () => void
+  onLutMissing?: (missing: boolean) => void
 }
 
 interface VideoFrameSource {
@@ -76,6 +80,7 @@ export class PlaybackController {
   private externalSubtitleRendering = false
   private colorBypassClipId: string | null = null
   private gamma = new PreviewGamma()
+  private lut = new PreviewLut()
   private audioContext: AudioContext | null = null
   private audioGraphs = new Map<string, AudioGraph>()
   private hooks: Hooks
@@ -398,7 +403,7 @@ export class PlaybackController {
         a.playbackRate = Math.min(16, Math.max(0.0625, speed * this.rate))
         // Gain envelope: volume scaled by the fade ramps (timeline seconds).
         const tl = playhead - clip.start
-        let gain = sampleScalarKeyframes(clip.volumeKeyframes, tl, clip.volume)
+        let gain = sampleScalarKeyframes(clip.volumeKeyframes, tl, clip.volume ?? 1)
         if (clip.fadeIn && tl < clip.fadeIn) gain *= tl / clip.fadeIn
         if (clip.fadeOut && tl > dur - clip.fadeOut) {
           gain *= Math.max(0, (dur - tl) / clip.fadeOut)
@@ -579,11 +584,17 @@ export class PlaybackController {
     // program: layers draw into an offscreen canvas, which is then drawn onto
     // the main canvas transformed/filtered. Text renders after, unaffected.
     const activeFx = this.activeEffects(playhead)
-    const useFx = layers.length > 0 && activeFx.length > 0
+    const useFx = activeFx.length > 0
     const target = useFx ? this.ensureFx(canvas) : canvas
     const tctx = useFx ? target.getContext('2d')! : ctx
+    let lutMissing = false
+    const visibleLuts = new Set<string>()
+    for (const { clip } of layers) {
+      if (clip.adjust?.lutPath) visibleLuts.add(clip.adjust.lutPath)
+    }
+    this.lut.retain(visibleLuts)
 
-    if (layers.length > 0) {
+    if (layers.length > 0 || useFx) {
       tctx.fillStyle = '#000'
       tctx.fillRect(0, 0, canvas.width, canvas.height)
       for (const layer of layers) {
@@ -618,13 +629,19 @@ export class PlaybackController {
         // about the clip center, offset from the canvas center by (x, y).
         tctx.translate(cx, cy)
         if (rotation) tctx.rotate((rotation * Math.PI) / 180)
-        if (layer.color) {
+        const graded = adj?.lutPath && this.lut.apply(adj.lutPath, layer, tctx.filter, () => {
+          if (!this.playing) this.paint(this.currentPlayhead)
+        })
+        if (adj?.lutPath && !graded) lutMissing = true
+        if (graded) tctx.filter = 'none'
+        const source = graded || layer.source
+        if (layer.color && !graded) {
           tctx.fillStyle = layer.color
           tctx.fillRect(-dw / 2, -dh / 2, dw, dh)
-        } else if (layer.source && crop) {
-          tctx.drawImage(layer.source, crop.x, crop.y, crop.width, crop.height, -dw / 2, -dh / 2, dw, dh)
-        } else if (layer.source) {
-          tctx.drawImage(layer.source, -dw / 2, -dh / 2, dw, dh)
+        } else if (source && crop) {
+          tctx.drawImage(source, crop.x, crop.y, crop.width, crop.height, -dw / 2, -dh / 2, dw, dh)
+        } else if (source) {
+          tctx.drawImage(source, -dw / 2, -dh / 2, dw, dh)
         }
         tctx.restore()
       }
@@ -643,6 +660,7 @@ export class PlaybackController {
       }
     }
 
+    this.hooks.onLutMissing?.(lutMissing)
     if (!this.externalSubtitleRendering) this.drawText(playhead)
   }
 
@@ -653,10 +671,10 @@ export class PlaybackController {
       if (track.kind !== 'effect') continue
       if (track.hidden) continue
       for (const c of track.clips) {
-        if (playhead >= c.start && playhead < c.end) out.push(c)
+        if (c.effect.type !== 'program-fade' && playhead >= c.start && playhead < c.end) out.push(c)
       }
     }
-    return out
+    return out.sort(compareTimelineEffects)
   }
 
   private ensureFx(canvas: HTMLCanvasElement): HTMLCanvasElement {
@@ -666,10 +684,8 @@ export class PlaybackController {
     return this.fx
   }
 
-  // Draw the composited program (in `src`) onto the main canvas with every
-  // active timeline effect applied — mirrors the export's program-effect
-  // chain: motion effects accumulate into one transform, blur/flash become
-  // canvas filters, glitch splits the R vs G/B channels.
+  // Alternate between the two existing canvases in export order. A color
+  // filter after motion must also process the newly exposed black borders.
   private compositeWithEffects(
     ctx: CanvasRenderingContext2D,
     canvas: HTMLCanvasElement,
@@ -677,50 +693,39 @@ export class PlaybackController {
     fx: EffectClip[],
     playhead: number
   ): void {
-    let dx = 0
-    let dy = 0
-    let scale = 1
-    let rot = 0
-    let glitch = 0
-    const filters: string[] = []
+    let input = src
     for (const c of fx) {
-      if (c.effect.region || c.effect.type === 'vignette' || c.effect.type === 'program-fade') continue
+      if (c.effect.region || c.effect.type === 'vignette') continue
       const tc = playhead - c.start
+      const output = input === src ? canvas : src
+      const dest = output === canvas ? ctx : output.getContext('2d')!
+      dest.save()
+      dest.fillStyle = '#000'
+      dest.fillRect(0, 0, canvas.width, canvas.height)
       if (isPixelEffect(c.effect.type)) {
         const p = samplePixelEffect(c.effect, tc, canvas.height)
-        if (p.blur > 0) filters.push(`blur(${p.blur}px)`)
-        if (p.brightness > 0.001) filters.push(`brightness(${1 + p.brightness})`)
-        if (p.glitchShift > glitch) glitch = p.glitchShift
+        if (p.glitchShift > 0) {
+          // R channel one way, G+B the other. 'lighter' re-adds them.
+          dest.drawImage(this.channel(input, '#ff0000', 0), -p.glitchShift, 0)
+          dest.globalCompositeOperation = 'lighter'
+          dest.drawImage(this.channel(input, '#00ffff', 1), p.glitchShift, 0)
+        } else {
+          if (p.blur > 0) dest.filter = `blur(${p.blur}px)`
+          if (p.brightness > 0) dest.filter = `brightness(${1 + p.brightness})`
+          if (p.colorFilter) dest.filter = p.colorFilter
+          dest.drawImage(input, 0, 0)
+        }
       } else {
-        const s = sampleEffect(c.effect, tc, c.end - c.start, canvas.height)
-        dx += s.dx
-        dy += s.dy
-        scale *= s.scale
-        rot += s.rot
+        const { dx, dy, rot, scale } = sampleEffect(c.effect, tc, c.end - c.start, canvas.height)
+        dest.translate(canvas.width / 2 + dx, canvas.height / 2 + dy)
+        if (rot) dest.rotate((rot * Math.PI) / 180)
+        if (scale !== 1) dest.scale(scale, scale)
+        dest.drawImage(input, -canvas.width / 2, -canvas.height / 2)
       }
+      dest.restore()
+      input = output
     }
-
-    ctx.fillStyle = '#000'
-    ctx.fillRect(0, 0, canvas.width, canvas.height)
-    ctx.save()
-    if (filters.length > 0) ctx.filter = filters.join(' ')
-    ctx.translate(canvas.width / 2 + dx, canvas.height / 2 + dy)
-    if (rot) ctx.rotate((rot * Math.PI) / 180)
-    if (scale !== 1) ctx.scale(scale, scale)
-    const x0 = -canvas.width / 2
-    const y0 = -canvas.height / 2
-    if (glitch > 0) {
-      // R channel one way, G+B (cyan) the other; 'lighter' re-adds them.
-      const r = this.channel(src, '#ff0000', 0)
-      const c = this.channel(src, '#00ffff', 1)
-      ctx.drawImage(r, x0 - glitch, y0)
-      ctx.globalCompositeOperation = 'lighter'
-      ctx.drawImage(c, x0 + glitch, y0)
-      ctx.globalCompositeOperation = 'source-over'
-    } else {
-      ctx.drawImage(src, x0, y0)
-    }
-    ctx.restore()
+    if (input !== canvas) ctx.drawImage(input, 0, 0)
     for (const clip of fx.filter(c => c.effect.type === 'vignette')) {
       const intensity = sampleEffectIntensity(clip.effect, playhead - clip.start)
       if (intensity === 0) continue
@@ -737,10 +742,10 @@ export class PlaybackController {
       ctx.fillRect(-canvas.width / (2 * rx), -canvas.height / (2 * ry), canvas.width / rx, canvas.height / ry)
       ctx.restore()
     }
-    // Regions stay fixed on the program canvas, after global motion/FX and
+    // Regions use program coordinates, after global motion/FX and
     // before titles, matching the export compositor's censorship pass.
-    for (const c of fx.filter(c => c.effect.region).sort((a, b) => a.start - b.start)) {
-      const region = c.effect.region!
+    for (const c of fx.filter(c => c.effect.region)) {
+      const region = regionAt(c.effect.region!, playhead - c.start)
       const r = censorshipPixels(region, canvas.width, canvas.height)
       const strength = censorshipStrength(c.effect, canvas.height)
       const source = this.censorSource ??= document.createElement('canvas')
@@ -749,17 +754,23 @@ export class PlaybackController {
       source.getContext('2d')!.drawImage(canvas, 0, 0)
       ctx.save()
       ctx.beginPath()
-      ctx.rect(r.x, r.y, r.width, r.height)
+      if (region.shape === 'ellipse') {
+        ctx.ellipse(r.x + r.width / 2, r.y + r.height / 2, r.width / 2, r.height / 2, 0, 0, Math.PI * 2)
+      } else ctx.rect(r.x, r.y, r.width, r.height)
       ctx.clip()
       if (region.mode === 'pixelate') {
         const small = this.censorSmall ??= document.createElement('canvas')
-        small.width = Math.max(1, Math.ceil(r.width / strength.block))
-        small.height = Math.max(1, Math.ceil(r.height / strength.block))
+        // Keep the mosaic fixed to the canvas when the mask moves. Otherwise
+        // every keyframe would reveal a slightly different sampling grid.
+        const grid = region.keyframes?.length || region.shape === 'ellipse'
+          ? { x: 0, y: 0, width: canvas.width, height: canvas.height } : r
+        small.width = Math.max(1, Math.ceil(grid.width / strength.block))
+        small.height = Math.max(1, Math.ceil(grid.height / strength.block))
         const smallContext = small.getContext('2d')!
         smallContext.imageSmoothingEnabled = false
-        smallContext.drawImage(source, r.x, r.y, r.width, r.height, 0, 0, small.width, small.height)
+        smallContext.drawImage(source, grid.x, grid.y, grid.width, grid.height, 0, 0, small.width, small.height)
         ctx.imageSmoothingEnabled = false
-        ctx.drawImage(small, r.x, r.y, r.width, r.height)
+        ctx.drawImage(small, grid.x, grid.y, grid.width, grid.height)
       } else {
         // Replace the region before drawing: blur transparency at a canvas
         // edge must never reveal the original unblurred pixels underneath.
@@ -796,90 +807,13 @@ export class PlaybackController {
     if (!ctx || !canvas || !doc) return
 
     for (const { clip } of visibleSubtitleLayers(doc, playhead)) {
-      const s = clip.style
-      const { alpha, scale, typewriter, px, py, lineHeight } = textLayerPose(clip, playhead, canvas)
-
-      ctx.save()
-      ctx.globalAlpha = alpha
-      if (scale !== 1) {
-        ctx.translate(px, py)
-        ctx.scale(scale, scale)
-        ctx.translate(-px, -py)
-      }
-      const lines = textLayerLines(clip, canvas.width, typewriter, ctx)
-      ctx.textAlign = s.align
-      ctx.textBaseline = 'middle'
-      ctx.lineJoin = 'round'
-      ctx.miterLimit = 2
-
-      const totalHeight = lineHeight * lines.length
-
-      // Resolve outline/shadow with sensible defaults: if the user dialed in a
-      // width or blur but never picked a color, fall back to black instead of
-      // silently rendering nothing.
-      const outlineW = s.outlineWidth ?? 0
-      const outlineColor = outlineW > 0 ? (s.outlineColor ?? '#000000') : null
-      const shBlur = s.shadowBlur ?? 0
-      const shX = s.shadowOffsetX ?? 0
-      const shY = s.shadowOffsetY ?? 0
-      const hasShadow = shBlur > 0 || shX !== 0 || shY !== 0
-      const shColor = hasShadow ? (s.shadowColor ?? '#000000') : null
-
-      lines.forEach((line, i) => {
-        const ly = py - totalHeight / 2 + lineHeight * (i + 0.5)
-
-        // Background box
-        if (s.background) {
-          const w = ctx.measureText(line).width
-          const pad = s.fontSize * 0.25
-          let bx = px - pad
-          if (s.align === 'center') bx = px - w / 2 - pad
-          else if (s.align === 'right') bx = px - w - pad
-          ctx.fillStyle = s.background
-          ctx.fillRect(bx, ly - lineHeight / 2, w + pad * 2, lineHeight)
-        }
-
-        // Outline pass — shadow rides along here so it sits behind everything
-        if (outlineColor) {
-          if (shColor) {
-            ctx.shadowColor = shColor
-            ctx.shadowBlur = shBlur
-            ctx.shadowOffsetX = shX
-            ctx.shadowOffsetY = shY
-          } else {
-            ctx.shadowColor = 'transparent'
-            ctx.shadowBlur = 0
-            ctx.shadowOffsetX = 0
-            ctx.shadowOffsetY = 0
-          }
-          ctx.strokeStyle = outlineColor
-          ctx.lineWidth = outlineW * 2 // half is clipped by the fill on top
-          ctx.strokeText(line, px, ly)
-        } else if (shColor) {
-          // No outline — drop the shadow on the fill instead
-          ctx.shadowColor = shColor
-          ctx.shadowBlur = shBlur
-          ctx.shadowOffsetX = shX
-          ctx.shadowOffsetY = shY
-        }
-
-        // Fill pass — clear shadow if outline already carried it (avoid double)
-        if (outlineColor) {
-          ctx.shadowColor = 'transparent'
-          ctx.shadowBlur = 0
-          ctx.shadowOffsetX = 0
-          ctx.shadowOffsetY = 0
-        }
-        ctx.fillStyle = s.color
-        ctx.fillText(line, px, ly)
-      })
-
-      ctx.restore()
+      drawTextLayer(ctx, clip, playhead, canvas)
     }
   }
 
   dispose(): void {
     this.gamma.dispose()
+    this.lut.dispose()
     this.playing = false
     cancelAnimationFrame(this.raf)
     for (const v of this.videos.values()) { v.dataset.disposed = 'true'; v.pause(); v.removeAttribute('src'); v.load() }

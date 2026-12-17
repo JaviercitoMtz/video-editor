@@ -120,6 +120,11 @@ async function gestures({ page, api, empty, project }) {
     await setDoc(api, project([title, other]))
     await choose(api, title.id, 0)
     await page.keyboard.press('Alt+2')
+    if (interruption === 'selección') {
+      // Open the list before focusing the spinbutton. The gesture under test
+      // must still end through a selection change, not a pointer blur.
+      await panel(page, 'Textos').getByRole('tab', { name: 'Lista', exact: true }).click()
+    }
     const show = page.getByRole('button', { name: 'Mostrar Propiedades', exact: true })
     if (await show.isVisible()) await show.click()
     const props = properties(page)
@@ -368,6 +373,7 @@ async function panelRows({ page, api, project }) {
   for (const name of ['Textos', 'Revisión']) {
     await page.keyboard.press(name === 'Textos' ? 'Alt+2' : 'Alt+5')
     const root = panel(page, name)
+    if (name === 'Textos') await root.getByRole('tab', { name: 'Lista', exact: true }).click()
     const list = root.getByRole('list', { name: name === 'Textos' ? 'Textos del proyecto' : 'Hora', exact: true })
     const first = list.getByRole('button', { name: /Texto largo 0001/ })
     await first.waitFor()

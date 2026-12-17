@@ -194,6 +194,7 @@ async function agentControls({ page, api, profile, project }) {
   await api('/command', { commands: [{ op: 'select', clipId: userText.id }, { op: 'setPlayhead', t: initial.playhead }] })
 
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('editor:panel', { detail: 'textos' })))
+  await page.getByRole('tablist', { name: 'Secciones de Textos' }).getByRole('tab', { name: 'Lista' }).click()
   const bulkButton = page.getByRole('button', { name: 'Edición en lote (3 textos)' })
   const dialog = page.getByRole('dialog', { name: 'Edición de textos en lote' })
   const openBulk = () => bulkButton.press('Enter')

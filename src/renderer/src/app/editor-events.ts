@@ -23,6 +23,22 @@ export function openPanel(panel: PanelId): void {
   window.dispatchEvent(new CustomEvent<PanelId>(PANEL_EVENT, { detail: panel }))
 }
 
+export type TextTab = 'titulos' | 'subtitulos' | 'lista'
+export const TEXT_TAB_EVENT = 'editor:text-tab'
+let pendingTextTab: TextTab | undefined
+
+export function openTextTab(tab: TextTab): void {
+  pendingTextTab = tab
+  openPanel('textos')
+  window.dispatchEvent(new CustomEvent<TextTab>(TEXT_TAB_EVENT, { detail: tab }))
+}
+
+export function takeTextTabRequest(): TextTab | undefined {
+  const tab = pendingTextTab
+  pendingTextTab = undefined
+  return tab
+}
+
 export type AudioTab = 'mezcla' | 'silencios' | 'musica'
 export const AUDIO_TAB_EVENT = 'editor:audio-tab'
 let pendingAudioTab: AudioTab | undefined
@@ -52,6 +68,10 @@ export type AppActionId =
   | 'recuperar'
   | 'exportar'
   | 'exportar-rapido'
+  | 'importar-subtitulos'
+  | 'exportar-subtitulos'
+  | 'pegar-atributos'
+  | 'seguir-sujeto'
   | 'atajos'
   | 'ajustes'
   | 'buscar'

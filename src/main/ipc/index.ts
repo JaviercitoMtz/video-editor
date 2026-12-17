@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'crypto'
 
 import { isProjectDocument, projectVersionError } from '@shared/document/validation'
 import { normalizeProjectDocument } from '@shared/document/ops'
+import type { SubtitleFormat } from '@shared/subtitles/files'
 
 export { isProjectDocument } from '@shared/document/validation'
 
@@ -11,7 +12,7 @@ import { ipcMain, dialog, BrowserWindow, app, type OpenDialogOptions } from 'ele
 
 import { promises as fs } from 'fs'
 
-import { dirname, isAbsolute, join } from 'path'
+import { dirname, extname, isAbsolute, join } from 'path'
 
 import { probe, thumbnail, waveform, extractPcm16k, createProxy, detectSilences } from '../services/media'
 import type { PreviousReel } from '@shared/reel/convert'
@@ -20,6 +21,10 @@ import { readReelFolder, restoreReelOverlayPaths } from '../services/reel-import
 import { cachedMediaJson } from '../services/media-cache'
 
 import { runExport } from '../ffmpeg/runner'
+import { ReferencePreview } from '../services/reference-preview'
+import { registerMotionTrackingIpc } from './motion-tracking'
+import { registerMulticamSyncIpc } from './multicam-sync'
+import type { ReferenceRequest, ReferenceResult } from '@shared/types/reference-preview'
 
 import type { ExportSettings } from '../ffmpeg/compile'
 
@@ -142,9 +147,13 @@ function documentPathsAreAllowed(doc: ProjectDocument): boolean {
 
 // Atomic write (tmp + rename) so a crash mid-write can't corrupt the only copy.
 
-async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
+function writeJsonAtomic(path: string, value: unknown): Promise<void> {
+  return writeTextAtomic(path, JSON.stringify(value))
+}
 
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
+async function writeTextAtomic(path: string, content: string): Promise<void> {
+
+  const tmp = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
 
   try {
 
@@ -154,7 +163,7 @@ async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
 
     try {
 
-      await handle.writeFile(JSON.stringify(value), 'utf8')
+      await handle.writeFile(content, 'utf8')
 
       await handle.sync()
 
@@ -329,7 +338,11 @@ let autosaveWriteQueue: Promise<void> = Promise.resolve()
 
 
 
-export async function flushAutosaves(): Promise<void> { await autosaveWriteQueue }
+const referencePreview = new ReferencePreview()
+
+export async function flushAutosaves(): Promise<void> {
+  await Promise.all([autosaveWriteQueue, referencePreview.cancel()])
+}
 
 
 
@@ -399,6 +412,70 @@ const exportControllers = new Map<number, AbortController>()
 
 
 export function registerIpc(): void {
+  registerMotionTrackingIpc(documentPathsAreAllowed)
+  registerMulticamSyncIpc()
+  const assertEditor = (event: Electron.IpcMainInvokeEvent): void => {
+    if (!BrowserWindow.fromWebContents(event.sender) || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('La prueba requiere la ventana del editor.')
+    }
+  }
+  ipcMain.handle('reference:run', async (event, doc: ProjectDocument, request: ReferenceRequest): Promise<ReferenceResult> => {
+    assertEditor(event)
+    if (!isProjectDocument(doc) || !documentPathsAreAllowed(doc)) {
+      return { error: 'El proyecto o las rutas de medios no son válidos para esta prueba.' }
+    }
+    const sender = event.sender
+    const owner = sender.id
+    const cancel = (): void => { void referencePreview.cancel(owner, request?.id) }
+    sender.once('destroyed', cancel)
+    sender.once('render-process-gone', cancel)
+    sender.once('did-start-loading', cancel)
+    try {
+      return await referencePreview.run(owner, doc, request, (fraction, update) => {
+        if (!sender.isDestroyed()) sender.send('reference:progress', request.id, fraction, update?.detail)
+      })
+    } finally {
+      sender.off('destroyed', cancel)
+      sender.off('render-process-gone', cancel)
+      sender.off('did-start-loading', cancel)
+    }
+  })
+  ipcMain.handle('reference:cancel', (event, id: string) => {
+    assertEditor(event)
+    return referencePreview.cancel(event.sender.id, id)
+  })
+  ipcMain.handle('reference:cube', async (event, path: string) => {
+    assertEditor(event)
+    assertAllowedPath(path)
+    if (extname(path).toLowerCase() !== '.cube') return null
+    const file = await fs.open(path, 'r')
+    try {
+      const stat = await file.stat()
+      if (!stat.isFile() || !stat.size || stat.size > 8 * 1024 * 1024) return null
+      const data = Buffer.alloc(stat.size)
+      const { bytesRead } = await file.read(data, 0, stat.size, 0)
+      return bytesRead === stat.size && /(?:^|\n)\s*LUT_3D_SIZE\s+\d+/i.test(data.toString('utf8', 0, 65536))
+        ? data.toString('utf8') : null
+    } finally { await file.close() }
+  })
+  app.on('before-quit', () => { void referencePreview.cancel() })
+
+  ipcMain.handle('subtitles:save', async (event, format: SubtitleFormat, content: string) => {
+    if ((format !== 'srt' && format !== 'vtt') || typeof content !== 'string' || !content.trim()) {
+      throw new Error('Expected a non-empty SRT or WebVTT file.')
+    }
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    const options = {
+      title: 'Exportar subtítulos',
+      defaultPath: `subtitulos.${format}`,
+      filters: [{ name: format === 'srt' ? 'SubRip' : 'WebVTT', extensions: [format] }]
+    }
+    const result = owner ? await dialog.showSaveDialog(owner, options) : await dialog.showSaveDialog(options)
+    if (result.canceled || !result.filePath) return { canceled: true }
+    if (extname(result.filePath).toLowerCase() !== `.${format}`) throw new Error('Unexpected subtitle file extension.')
+    await writeTextAtomic(result.filePath, content)
+    return { ok: true, path: result.filePath }
+  })
   app.on('before-quit', () => { for (const controller of exportControllers.values()) controller.abort() })
 
   const recoveryRoot = (): string => join(app.getPath('userData'), 'project-recovery')
@@ -478,7 +555,7 @@ export function registerIpc(): void {
 
     assertAllowedPath(filePath)
 
-    return cachedMediaJson(mediaCacheRoot(), 'waveforms', filePath, 'waveform-v1:400', () =>
+    return cachedMediaJson(mediaCacheRoot(), 'waveforms', filePath, 'waveform-v2:400', () =>
 
       waveform(filePath)
 

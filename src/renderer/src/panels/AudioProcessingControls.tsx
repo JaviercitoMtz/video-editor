@@ -171,18 +171,18 @@ export function SoundControls({ clip, locked }: { clip: SoundClip; locked: boole
         {audio.normalize && (
           <Slider disabled={locked} label="Volumen objetivo" value={audio.targetLufs ?? -14} min={-24} max={-8} step={1} display={`${audio.targetLufs ?? -14} LUFS`} describedBy={normalizeNote} onChange={(value) => setAudio({ targetLufs: value }, 'targetLufs')} />
         )}
-        <PreviewNote id={normalizeNote}>La normalización solo se escucha en el MP4 exportado.</PreviewNote>
+        <PreviewNote id={normalizeNote} reference>La normalización solo se escucha en la prueba y en el MP4 final.</PreviewNote>
       </Section>
 
       <Section title="Ecualizador de tres bandas">
-        <PreviewNote id={eqNote} />
+        <PreviewNote id={eqNote} reference>Ecualización aproximada en el visor rápido.</PreviewNote>
         <Slider disabled={locked} label="Graves · 100 Hz" value={eq.low} min={-18} max={18} step={0.5} display={`${fixed(eq.low, 0.5)} dB`} describedBy={eqNote} onChange={(value) => setEq({ low: value }, 'low')} />
         <Slider disabled={locked} label="Medios · 1 kHz" value={eq.mid} min={-18} max={18} step={0.5} display={`${fixed(eq.mid, 0.5)} dB`} describedBy={eqNote} onChange={(value) => setEq({ mid: value }, 'mid')} />
         <Slider disabled={locked} label="Agudos · 10 kHz" value={eq.high} min={-18} max={18} step={0.5} display={`${fixed(eq.high, 0.5)} dB`} describedBy={eqNote} onChange={(value) => setEq({ high: value }, 'high')} />
       </Section>
 
       <Section title="Compresor">
-        <PreviewNote id={compressorNote} />
+        <PreviewNote id={compressorNote} reference>Compresión aproximada en el visor rápido.</PreviewNote>
         <Check disabled={locked} label="Activar compresor" checked={compressor.enabled} describedBy={compressorNote} onChange={(enabled) => setCompressor({ enabled }, 'enabled')} />
         {compressor.enabled && (
           <>

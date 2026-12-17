@@ -1,16 +1,24 @@
-import type { CensorshipRegion, ClipEffect } from '../types/document'
+import type { CensorshipRegion, ClipEffect, RegionBounds } from '../types/document'
+import { orderedPath } from './motion-path'
 
 export const DEFAULT_CENSORSHIP_REGION: CensorshipRegion = {
   mode: 'blur', x: 0.3, y: 0.3, width: 0.4, height: 0.4
 }
 
-export function isCensorshipRegion(value: unknown): value is CensorshipRegion {
-  if (!value || typeof value !== 'object') return false
-  const r = value as CensorshipRegion
-  return ['blur', 'pixelate'].includes(r.mode) &&
-    [r.x, r.y, r.width, r.height].every(v => typeof v === 'number' && Number.isFinite(v)) &&
+export function validBounds(value: unknown): value is RegionBounds {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const r = value as RegionBounds
+  return [r.x, r.y, r.width, r.height].every(v => typeof v === 'number' && Number.isFinite(v)) &&
     r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0 &&
     r.x + r.width <= 1.00000001 && r.y + r.height <= 1.00000001
+}
+
+export function isCensorshipRegion(value: unknown): value is CensorshipRegion {
+  if (!validBounds(value)) return false
+  const r = value as CensorshipRegion
+  return (r.mode === 'blur' || r.mode === 'pixelate') &&
+    (r.shape === undefined || r.shape === 'rectangle' || r.shape === 'ellipse') &&
+    (r.keyframes === undefined || (orderedPath(r.keyframes) && r.keyframes.every(validBounds)))
 }
 
 // Align both engines to the chroma grid. Expand outward so rounding never

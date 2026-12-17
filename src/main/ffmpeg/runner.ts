@@ -10,6 +10,7 @@ import { resolveTextFont } from '@shared/subtitles/text-style'
 import { projectDuration, type TimeRange } from '@shared/document/ops'
 import { invalidField } from '@shared/document/validation-issue'
 import { compileExportPlan, type ExportSettings, type MasterLimiterSettings } from './compile'
+import { stageLuts } from './stage-luts'
 import { ffmpegBin } from './bin-paths'
 
 export type ExportProgressStage = 'preparing' | 'encoding' | 'finalizing' | 'completed'
@@ -160,61 +161,8 @@ async function runExportNow(
       report(0.02, 'preparing', 'Subtítulos y fuentes preparados')
     }
 
-    // Stage external .cube files beside the filtergraph. Relative names avoid
-    // Windows drive-letter/colon escaping inside ffmpeg's lut3d filter.
-    let exportDoc = doc
-    const lutPaths = [...new Set(
-      doc.tracks
-        .filter((track) => track.kind === 'video')
-        .flatMap((track) => track.clips)
-        .map((clip) => clip.adjust?.lutPath)
-        .filter((value): value is string => typeof value === 'string' && value.length > 0)
-    )]
-    if (lutPaths.length > 0) {
-      const replacements = new Map<string, string>()
-      for (let index = 0; index < lutPaths.length; index++) {
-        const name = `lut-${index}.cube`
-        const stat = await fs.stat(lutPaths[index])
-        if (!stat.isFile() || stat.size <= 0 || stat.size > 64 * 1024 * 1024) {
-          throw invalidField('export.doc.clips.adjust.lutPath', 'a non-empty .cube file no larger than 64 MiB', lutPaths[index], `Invalid LUT file: ${lutPaths[index]}`)
-        }
-        const handle = await fs.open(lutPaths[index], 'r')
-        const headerBuffer = Buffer.alloc(Math.min(stat.size, 64 * 1024))
-        try {
-          await handle.read(headerBuffer, 0, headerBuffer.length, 0)
-        } finally {
-          await handle.close()
-        }
-        const header = headerBuffer.toString('utf8')
-        if (!/(?:^|\n)\s*LUT_(?:1D|3D)_SIZE\s+\d+/i.test(header)) {
-          throw invalidField('export.doc.clips.adjust.lutPath', 'a .cube file with a valid LUT size header', lutPaths[index], `Invalid .cube LUT: ${lutPaths[index]}`)
-        }
-        await fs.copyFile(lutPaths[index], join(work, name))
-        replacements.set(lutPaths[index], name)
-      }
-      exportDoc = {
-        ...doc,
-        tracks: doc.tracks.map((track) =>
-          track.kind === 'video'
-            ? {
-                ...track,
-                clips: track.clips.map((clip) =>
-                  clip.adjust?.lutPath
-                    ? {
-                        ...clip,
-                        adjust: {
-                          ...clip.adjust,
-                          lutPath: replacements.get(clip.adjust.lutPath) ?? clip.adjust.lutPath
-                        }
-                      }
-                    : clip
-                )
-              }
-            : track
-        )
-      }
-      report(0.04, 'preparing', 'LUT de color preparadas')
-    }
+    const exportDoc = await stageLuts(doc, work, signal)
+    if (exportDoc !== doc) report(0.04, 'preparing', 'LUT de color preparadas')
 
     const plan = compileExportPlan(exportDoc, {
       ...safeSettings,

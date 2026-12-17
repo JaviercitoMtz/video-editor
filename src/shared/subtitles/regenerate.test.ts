@@ -45,4 +45,15 @@ describe('subtitle regeneration', () => {
   it('keeps earlier clips in append mode and still respects protected intervals', () => {
     expect(regenerateSubtitles(doc, null, segments, false)).toEqual({ preserved: 3, removeIds: [], additions })
   })
+
+  it('protects imported captions and captions on locked tracks without placing duplicates over them', () => {
+    const mixed = structuredClone(doc)
+    mixed.tracks = [
+      { kind: 'text', id: 'file', clips: [{ ...caption, id: 'srt', source: 'subtitle', origin: { by: 'agent' } }] },
+      { kind: 'text', id: 'locked', locked: true, clips: [{ ...caption, id: 'lock', start: 2, end: 3, origin: undefined }] }
+    ]
+    const result = regenerateSubtitles(mixed, null, [{ start: 0, end: 1 }, { start: 1, end: 2 },
+      { start: 2, end: 3 }, { start: 3, end: 4 }], true)
+    expect(result).toEqual({ removeIds: [], preserved: 2, additions: [{ start: 0, end: 1 }, { start: 3, end: 4 }] })
+  })
 })

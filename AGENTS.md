@@ -8,7 +8,8 @@ to drive the running editor** to perform video edits for the user.
 
 When the app is running (`npm run dev` or the packaged app) it serves an HTTP
 API on `http://127.0.0.1:7899` (override with `VIDEO_EDITOR_AGENT_PORT`).
-Everything you can do in the UI you can do here. Check it's up:
+Use the API for editing and rendering. Owner review actions stay in the UI.
+Check it's up:
 
 ```bash
 curl -s http://127.0.0.1:7899/ping
@@ -19,8 +20,8 @@ curl -s http://127.0.0.1:7899/ping
 
 ```bash
 curl -s http://127.0.0.1:7899/doc
-# { doc: { assets, tracks: [{ id, kind: video|audio|text, clips: [...] }] },
-#   playhead, selectedClipId, duration }
+# { doc: { assets, tracks: [{ id, kind: video|audio|text|effect, clips: [...] }] },
+#   playhead, selectedClipId, duration, revision, activeSequenceId }
 ```
 
 Effects ("youtuber kit") — two ways to use them, both in preview + export:
@@ -29,26 +30,47 @@ Effects ("youtuber kit") — two ways to use them, both in preview + export:
   `{ "op": "addEffect", "type": "glitch", "at": 2, "duration": 1.5, "intensity": 0.8 }`
   — lands as a clip on the FX track (created on demand); move/trim/split/remove
   it like any clip. Types: `shake | zoom-in | zoom-out | pulse | wiggle | spin`
-  (motion) plus `glitch | blur | flash | vignette | program-fade` (pixel).
+  (motion) plus `glitch | blur | flash | grayscale | sepia | invert | vignette | program-fade` (pixel).
 - **Per-clip motion effect** (also in Properties ▸ Movimiento tab ▸ Movimiento del clip — runs for the WHOLE
   clip, so prefer a timeline effect unless that is what you want):
   `{ "op": "update", "clipId": "...", "patch": { "effect": { "type": "shake" } } }`
   — motion types only; composes with `transform`/`keyframes`. Remove with
   `"effect": null`.
 
-Optional params everywhere: `intensity` (0..1, default 0.5), `freq` (Hz;
-spin = rev/s).
+Optional params include `intensity` (0..1, default 1 for grayscale, sepia and
+invert, 0.5 otherwise), `freq` (Hz, spin = rev/s) and `intensityKeyframes`
+(points with clip-relative `t` in seconds and `value` in 0..1). Points override
+base intensity and interpolate linearly. A 50% invert produces a gray frame.
+For example, fade to black and white over two seconds with
+`{"op":"addEffect","type":"grayscale","at":1,"duration":2,"intensityKeyframes":[{"t":0,"value":0},{"t":2,"value":1}]}`.
+Color treatments act before titles, subtitles and regional masks.
 
-Regional censorship: `addEffect` with `type: "blur"` accepts
-`region: { mode: "blur" | "pixelate", x, y, width, height }`. Coordinates are
-normalized 0..1, measured from the program canvas top-left; the rectangle must
-fit inside the canvas. Example: `{ "op": "addEffect", "type": "blur", "at": 2,
-"duration": 3, "intensity": 0.75, "region": { "mode": "pixelate", "x": 0.2,
-"y": 0.3, "width": 0.4, "height": 0.2 } }`. Regions run after other timeline FX
-and before titles/subtitles, over `[start,end)`, in preview and export. Multiple
-regions can overlap. Masks are static: no tracking or intensity keyframes.
-The UI is in the Efectos panel ▸ Censura (Pixelar zona, Desenfocar zona), then
-Properties ▸ Zona; rectangles, start and duration are editable and undoable. Review moving subjects over the full range.
+**Regional censorship** uses `addEffect` with `type: "blur"` and
+`region.mode` set to `blur` or `pixelate`. The optional `shape` is `rectangle`
+(default) or `ellipse`. Supply the bounding box as fractions of the program
+canvas measured from the top left. Each box must fit inside the canvas.
+To animate the box, supply `region.keyframes` in strictly increasing
+clip-relative seconds. Position and size interpolate linearly and hold at
+the ends. A regional effect has constant intensity. For example, this mask
+moves right and grows slightly over three seconds.
+
+```json
+{
+  "op": "addEffect", "type": "blur", "at": 2, "duration": 3, "intensity": 0.75,
+  "region": {
+    "mode": "pixelate", "shape": "ellipse", "x": 0.2, "y": 0.3, "width": 0.2, "height": 0.2,
+    "keyframes": [
+      { "t": 0, "x": 0.2, "y": 0.3, "width": 0.2, "height": 0.2 },
+      { "t": 3, "x": 0.6, "y": 0.3, "width": 0.25, "height": 0.25 }
+    ]
+  }
+}
+```
+
+Regions can overlap and run after video effects and before text over
+`[start,end)`. Use **Efectos ▸ Censura** and **Propiedades ▸ Zona** to draw,
+animate or track a mask. Review the entire exported interval on moving
+subjects, especially if the subject leaves the frame.
 
 Clip shapes (see `src/shared/types/document.ts` for every field):
 - **video/audio clips**: `{ id, assetId, start, inPoint, outPoint, speed?, volume?, muted? }`
@@ -86,8 +108,10 @@ optional `ref` for provenance.
 
 ### Edit: POST /command
 
-Send one or many commands; a batch is applied as **one undo step** (the human
-can Ctrl+Z your whole edit). Returns the updated document.
+Send one or many commands. Timeline edits in a batch form **one undo step**.
+Selection and playhead changes are outside timeline history. Imported assets
+remain in the media bin after undo. Adding an asset clears redo. The response
+includes the updated document.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7899/command -H "Content-Type: application/json" -d '{
@@ -101,22 +125,38 @@ curl -s -X POST http://127.0.0.1:7899/command -H "Content-Type: application/json
 }'
 ```
 
-Available ops (payloads mirror `AgentCommand` in `src/renderer/src/agent/bridge.ts`):
+Available ops (see `AgentCommand` in `src/shared/agent/commands.ts`):
 
 | op | payload | notes |
 |---|---|---|
 | `addMedia` | `assetId, at?, trackId?, ref?` | video clips with audio auto-detach their audio track |
-| `addText` | `text, at, duration?, style?, animIn?, animOut?, source?, speaker?, words?, ref?` | Style overrides the default. Words use clip-relative seconds. |
+| `addText` | `text, at, duration?, trackId?, template?, preset?, style?, animIn?, animOut?, animInDuration?, animOutDuration?, source?, speaker?, words?, karaoke?, motionPath?, ref?` | First unlocked text track by default. Template first, preset second, explicit fields last. Words and motion points use clip-relative seconds. |
+| `importSubtitles` | `format, content, at?, preset?` | Import SRT or WebVTT text in a new track. The optional offset defaults to 0. |
+| `cutTranscript` | `anchor, focus?` or `range: {start,end}` | Ripple-delete a spoken selection from the active sequence. |
+| `createMulticam` | `clipIds, offsets?` | Group cameras on separate tracks. Supplying offsets opts into trimming to the shared interval. |
+| `cutMulticam` | `angle, at` and either `groupId` or `clipId` | Switch camera at timeline time, including linked audio. |
+| `pasteAttributes` | `sourceClipId, clipIds, groups` | Copy selected settings to distinct, unlocked clips of the same track kind. |
 | `split` | `clipId, at` or `times: number[]` | Cuts must be inside the requested clip. Linked audio splits with it. |
 | `remove` | `clipId, ripple?` | `ripple: true` closes the gap |
 | `move` | `clipId, start` | |
 | `update` | `clipId, patch` | any clip field: `speed`, `volume`, `muted`, `opacity`, `transform`, `adjust`, `text`, `style`, `transitionIn/Out`, `fadeIn/Out`, `effect` |
 | `detachAudio` | `clipId` | manual detach (automatic on add) |
-| `addEffect` | `type, at?, duration?, intensity?, freq?, region?, ref?` | timeline effect on the FX track (default: 3s at the playhead) |
-| `removeTimeRanges` | `ranges: [{start,end}]` | ripple-deletes timeline ranges across ALL tracks |
-| `duplicate` / `addTrack` / `setPlayhead` / `select` / `setProjectName` / `undo` / `redo` | | |
+| `addEffect` | `type, at?, duration?, intensity?, intensityKeyframes?, freq?, region?, ref?` | Timeline effect on the FX track (default 3s at the playhead). |
+| `removeTimeRanges` | `ranges: [{start,end}]` | Ripple-delete across tracks in the active sequence. A blocked edit or a cut with no effect is rejected. |
+| `duplicate` / `addTrack` / `setPlayhead` / `select` / `setProjectName` | `clipId` / `kind` / `t` / `clipId` / `name` | Select accepts null to clear the selection. |
+| `addSfx` | `assetId, at, volume?, ref?` | Place a registered audio asset. |
+| `undo` / `redo` | | History-only batches. Each command acts separately. Preview is unsupported. |
 | `addAsset` | `asset` | prefer `POST /import` which probes the file for you |
 | `setDoc` / `replaceDoc` | `doc` | Send as a standalone command. `setDoc` resets history. `replaceDoc` keeps one undo step. |
+
+For example, `{"op":"pasteAttributes","sourceClipId":"a","clipIds":["b","c"],"groups":["style","animation"]}`
+copies the look and animation of a title. Read `commands.attributes.groups` in
+`GET /capabilities` for the exact fields by clip kind. Select only groups
+present on the source. Each group replaces its fields as a unit. Keyframe
+times scale to each target's duration. This preserves the target media, text,
+words, timing, speed and links. Regional effects cannot be sources or targets.
+An incompatible target rejects the batch. Read `updatedClipIds` in the
+command result. A successful no-op reports `reason: "unchanged"`.
 
 Timing patches through `update` report `applied`, `reason` and `actual: {start,end}`
 in `commandResults`. An unlinked video or audio timing update uses the nearest fitting gap
@@ -164,20 +204,45 @@ protects accepted clips like edited ones and reports them with the reason
 or remove an accepted clip unless the user explicitly asks.
 
 `addText` defaults to `source: "agent"`. Use `source: "transcription"` for
-regenerable speech captions. Ordinary UI text uses `"manual"`. Textos panel ▸ **Edición en lote…**
-can filter and edit text from any source.
+regenerable speech captions and `"subtitle"` for fixed captions. Ordinary UI
+titles use `"manual"`. **Textos ▸ Lista ▸ Edición en lote…** can filter and
+edit text from any source.
+
+Use the editable title templates `headline`, `lower-third`, `chapter` and
+`callout` from **Textos ▸ Títulos**. For example,
+`{"op":"addText","template":"lower-third","at":2,"duration":4,"text":"Ana · Dirección"}`.
+The template scales to the project canvas. A `preset` modifies the style and
+explicit values take precedence. An explicit `trackId` must be an unlocked text
+track. Without it the editor picks the first unlocked text track.
 
 ### Agent API v2: plan safely, then verify
 
-- `GET /capabilities` — discover supported commands, analysis engines, models,
-  collision policies and known limitations.
-- `GET /doc` — includes a content `revision`. Send it back as
-  `expectedRevision` to prevent stale edits.
+- `GET /capabilities` — read `commands.operations` for the public commands
+  and their required and optional fields. See `commands.batch` for request
+  controls, limits and history rules. The `effects`, `region`, `attributes`,
+  `subtitles`, `text`, `transcript`, `multicam` and `tracking` entries under
+  `commands` include supported values.
+  Cross-field constraints still apply, e.g. a split needs `at` or `times`.
+- `GET /doc` — send `revision` and `activeSequenceId` back as
+  `expectedRevision` and `expectedSequenceId` on preview and apply.
+  Both are optional. A null sequence requires the main timeline. A mismatch
+  returns HTTP 409 with `revision_conflict`. The `duration` field describes
+  the entire project. Use `sequenceDuration` for the active timeline, in seconds.
 - `POST /command/preview` — dry-run a command batch without touching document,
   history, selection or autosave. Returns a document diff and command results.
-- `POST /command` — accepts `expectedRevision`, `idempotencyKey` and `commands`.
-  A thrown command rolls the complete batch back; successful batches remain one
-  undo step.
+- `POST /command` — send a single command or a `commands` array. Keep
+  `dryRun`, `force`, preconditions, `origin` and `idempotencyKey` at the request
+  level. Boolean flags require JSON booleans. A rejected command rolls back
+  the batch. Never mix history operations with edits.
+- Only `/command`, `/command/preview`, `/macros/apply` and `/edit/apply-variant`
+  accept `dryRun: true`. Other endpoints reject it with HTTP 400. Omit this
+  flag when requesting a plan or creating an analysis job.
+- Use a fresh `idempotencyKey` for each new request. Retry an identical
+  request, including its original preconditions, for `idempotentReplay: true`
+  while the resulting revision, sequence and project session still match.
+  A changed request or destination returns HTTP 409. The in-memory cache
+  holds 200 results. After a restart or eviction, check the document before
+  retrying. Use different keys for preview and apply.
 - `POST /checkpoints` / `GET /checkpoints` / `POST /checkpoints/:id` — named,
   in-memory checkpoints and undoable rollback. Undo and redo retain the media
   needed by the restored clips. Restoring a checkpoint follows the project
@@ -185,7 +250,10 @@ can filter and edit text from any source.
 - `POST /jobs`, `GET /jobs/:id`, `DELETE /jobs/:id` — background work with
   progress and cancellation. Types include `analyze`, `transcribe`,
   `autoSubtitles`, `detectSilences`, `removeSilences`, `export`,
-  `renderPreview`, `verifyRender`, and `contentWorkflow`.
+  `renderPreview`, `verifyRender`, `trackMotion`, `syncMulticam` and `contentWorkflow`.
+  Pass `expectedRevision` and `expectedSequenceId` **inside `payload`** for
+  transcription, subtitle, silence-removal, tracking, sync and preview jobs.
+  The corresponding direct routes take these fields at the top level.
 - `removeSilences` and `autoSubtitles` bind to the project, revision and
   sequence active when the request is dispatched. A changed destination ends
   the job with `state: "failed"` and `code: "revision_conflict"` before edits
@@ -201,6 +269,7 @@ can filter and edit text from any source.
 - `POST /edit/variants` plans from agent-supplied moment candidates;
   `POST /edit/apply-variant` accepts a persisted plan `artifactId`, a variant,
   `expectedRevision`, and optional `dryRun`. Applying remains one undo step.
+  Plans include `sequenceId`. Older plans without it require the main timeline.
 - `GET /artifacts`, `GET /artifacts/:id`, `DELETE /artifacts/:id` — persistent
   analysis and plan outputs that survive an app restart.
 - `GET /events` — Server-Sent Events for job/document progress.
@@ -210,7 +279,17 @@ can filter and edit text from any source.
 - `POST /macros/plan` / `POST /macros/apply` — deterministic plans for
   `removeDeadAir`, `removeFillerWords`, `makeHighlightCut`, `createHook`,
   `duckMusicUnderSpeech`, `reframeVertical`, and `captionSpeech`.
+- Macro and variant planning and application accept `expectedSequenceId`.
+  Inside a nested sequence, generated edits and `pasteAttributes` destinations
+  are limited to that sequence. The main timeline is the composite view.
+  To change the project canvas, return to the main timeline. Application
+  results include `activeSequenceId`, `sequenceDuration` and project `duration`.
+  Highlight cuts and variants must preserve video or audio if present.
+  A title over a gap alone is insufficient in that case.
 - `POST /verify` — static timeline/media/audio/subtitle validation.
+  The `subtitle.outside_canvas` warning uses estimated glyph widths, line
+  wrapping and the text anchor. Inspect the actual preview for font-specific
+  metrics, outline, shadows and animated motion.
 - `POST /preview-render` — starts a range-render job (maximum five minutes),
   optionally followed by output verification.
 - `POST /verify-render` — checks an allowed render for decode errors, black
@@ -232,11 +311,14 @@ first failing field using paths such as `setDoc.doc.tracks[0].clips[1].outPoint`
 |---|---|---|
 | 400 | `invalid_request` | Invalid request body, endpoint input or project document. |
 | 400 | `command_not_applied` | Rejected command. `details.index` is the zero-based index and `commandResults` stays in input order. |
+| 400 | `empty_edit_plan` | A highlight selection or variant would leave no material. Choose ranges containing clips. |
 | 404 | `artifact_not_found` | Artifact ID was not found. |
 | 404 | `edit_plan_not_found` | Artifact ID did not resolve to an edit plan. |
 | 409 | `revision_conflict` | The document revision, project, sequence or active edit changed. |
 | 409 | `unsaved_changes` | Project replacement requires a save or explicit `force: true`. |
-| 409 | `idempotency_conflict` | The key was already used for a different request. |
+| 409 | `idempotency_conflict` | The key was already used for a different request or destination. |
+| 409 | `locked_track` | A generated macro or variant would alter a locked track. |
+| 409 | `sequence_scope` | A nested edit requested a project-wide canvas change. |
 | 409 | `stale_edit_plan` | The edit plan was built for a different revision. |
 
 Host and origin checks return HTTP 403 with `error` and `details`. A failed
@@ -292,12 +374,150 @@ Use `POST /detect-silences` (same body) to preview the ranges without editing.
 The Audio ▸ Silencios panel binds prepared ranges to the project revision and
 sequence. Prepare the ranges again after a timeline edit or sequence change.
 
-### Subtitles (one call — never write text clip by clip)
+### Exchange subtitles as SRT or WebVTT
+
+Use **Textos ▸ Subtítulos** or send UTF-8 content inline. The editor creates
+a new text track in the active sequence in one undo step. Import accepts up to
+1,000,000 characters and 10,000 cues. `at` adds a nonnegative offset in seconds.
+Invalid input rejects the entire import. The default style scales to the canvas.
+
+```json
+{
+  "op": "importSubtitles",
+  "format": "srt",
+  "content": "1\n00:00:00,250 --> 00:00:02,000\nHola, mundo\n",
+  "at": 3,
+  "preset": "minimal-white"
+}
+```
+
+`GET /subtitles?format=vtt&includeTitles=false` returns JSON with `format`,
+`count`, `content`, `revision` and `activeSequenceId`. Save `content` as UTF-8.
+The default format is `srt`. Only nonempty captions on visible text tracks in
+the active sequence are included. Export from the main timeline selects
+captions with no sequence ID. Open a nested sequence to export its captions.
+Optionally filter by `trackId` or include
+other text with `includeTitles=true`. An empty selection returns an empty
+string. The interchange carries plain text and millisecond timing. Styling,
+placement, animations and karaoke timing stay in the project.
+
+### Cut an interview by words
+
+Use **Textos ▸ Subtítulos ▸ Editar por transcripción** or search with Ctrl+K.
+In the API, `GET /transcript` returns `{units,count,revision,activeSequenceId}`
+from captions, timed text and source transcripts on the selected sequence.
+Here `null` selects only clips on the main sequence. Each unit contains
+`text`, timeline `start` and `end`, `precision` (`word` or `segment`), `source`
+and optional `speaker` and `clipId`. Without reliable word boundaries a
+whole phrase is one selectable unit.
+
+1. To cut units 3 through 5 inclusive, preview
+   `{"op":"cutTranscript","anchor":3,"focus":5}` via `/command/preview`.
+   Indices start at zero and refer to the document at that point in the batch.
+   Read the transcript again after a cut.
+2. To hear the splice first, use `POST /preview-render` or a `renderPreview`
+   job. Supply an absolute `path` ending in `.mp4`, `from` and `to` in the
+   resulting timeline (up to 300 seconds) and `transcriptCut: {"anchor":3,"focus":5}`.
+   The job renders a copy, reports the removed interval and leaves history
+   unchanged. Defaults are half resolution and CRF 28. Use `settings` to
+   override them and `verify: false` to skip verification.
+3. Send the reviewed command to `/command` with the same revision and
+   sequence preconditions. The cut includes intervening pauses and ripples
+   all tracks in that sequence as one undo step. Cuts that would move a
+   locked or accepted clip, split an unaligned caption or remove all media
+   are rejected.
+
+For a rejected command, inspect `details.reason` and the failing command's
+`reason`. A failed splice preview exposes the same reason in
+`job.details.reason`. The list is in `commands.transcript.rejectionReasons`
+on `/capabilities`. For `partial_word` or `unaligned_caption`, expand the
+selection. For `locked_track` or `accepted_clip`, leave protected material
+alone. Check linked source timing for `incompatible_link`. A stale revision
+or sequence precondition still returns HTTP 409 `revision_conflict`.
+
+For a temporary transcript, `POST /transcribe` or the `transcribe` job
+returns `{segments,units,revision,activeSequenceId}` without adding captions.
+Use the selected units' absolute times, e.g.
+`{"op":"cutTranscript","range":{"start":4.96,"end":5.96}}`. Use the same
+`range` inside `transcriptCut` when previewing. Temporary indices belong
+only to that result.
+
+### Track a subject or animate a title
+
+`addText` and `update` accept `motionPath`, for example
+`[{"t":0,"dx":0,"dy":0},{"t":2,"dx":0.25,"dy":-0.1}]`. Each point adds a
+normalized offset to `style.x` and `style.y`. Times are strictly increasing,
+relative to the clip. Use `patch: {"motionPath":null}` to clear the path or
+`pasteAttributes` with group `textMotion` to retime it for another title.
+
+To follow a high-contrast feature, select a text clip, regional effect or
+graphic above another video track. The box covers the feature in the first
+sample. This job analyzes the underlying video locally.
+
+```json
+{
+  "type": "trackMotion",
+  "payload": {
+    "clipId": "title", "at": 2, "duration": 3, "placement": "above",
+    "bounds": { "x": 0.2, "y": 0.3, "width": 0.15, "height": 0.2 }
+  }
+}
+```
+
+`at` is a timeline time, defaulting to the clip start. Duration defaults to
+the remaining clip up to 60 seconds. Use `above`, `center` or `offset`
+(preserve initial separation). Masks follow the box itself. Analysis accepts
+up to 4K and 120 fps and samples at up to 15 fps with a 480 px maximum side.
+Choose a detail at least 8 px wide and tall in that sample.
+
+Poll `GET /jobs/:id`. Inspect `result.points`, `confidence` and any `lostAt`
+(times relative to the clip). Tracking stops at an uncertain match. A
+missing or null `patch` means there is no usable path. Review partial tracks
+before applying. Use `update` with `result.clipId` and `result.patch` in a
+preview, then apply with `expectedRevision: result.revision` and
+`expectedSequenceId: result.activeSequenceId` at request level. A bad box
+identifies `trackMotion.bounds`. A frame read failure reports
+`motion_analysis_failed`. Cancellation leaves the document unchanged.
+
+### Synchronize and switch cameras
+
+Use **Estructura ▸ Multicámara** or submit
+`{"type":"syncMulticam","payload":{"clipIds":["takeA","takeB"]}}` to
+`POST /jobs`. The job compares linked microphones or camera sound against
+camera 1. It analyzes up to 45 timeline seconds and 90 source seconds per
+camera, in 10 ms steps, for 2–9 cameras. Check the proposed `range`,
+`offsets` and per-camera correlation in `cameras`. Weak or ambiguous sound
+can require manual offsets. The job only proposes changes. Camera sync,
+transcription, waveforms and export use source timestamps, including silence
+before a late audio stream and gaps between audio packets.
+
+Use separate unlocked video tracks in the same sequence. Camera numbers
+start at 1 in document video-track order. Without `offsets` the clips must
+already share a start and end. Supplying `offsets`, even `{}`, trims all
+takes and their linked audio to a common interval. Values are signed source
+seconds by video clip ID. Preview the proposed group with the job's
+preconditions and check the returned range. A batch can create the group
+and choose a new angle using a member clip ID.
+
+```json
+{
+  "commands": [
+    { "op": "createMulticam", "clipIds": ["takeA","takeB"], "offsets": { "takeA": 0, "takeB": 0.4 } },
+    { "op": "cutMulticam", "clipId": "takeA", "angle": 2, "at": 3.5 }
+  ]
+}
+```
+
+Read `groupId` from the applied creation result for later switches.
+Only the active camera and its linked audio play. Independent audio
+continues. Hidden or already active angles cannot be selected.
+
+### Automatic subtitles (one call)
 
 ```bash
 curl -s -X POST http://127.0.0.1:7899/auto-subtitles -H "Content-Type: application/json" \
   -d '{ "preset": "youtube-bold", "style": { "fontSize": 72, "y": 0.85 } }'
-# transcribes the main video track with local Whisper and lands every caption
+# transcribes the program audio with local Whisper and lands every caption
 # as a text clip, all as ONE undo step. Takes a while on first run (model download).
 ```
 
@@ -315,14 +535,19 @@ curl -s -X POST http://127.0.0.1:7899/auto-subtitles -H "Content-Type: applicati
   chunks if the model has no word alignment.
 - With no new segments, the document and undo history stay unchanged. With
   new segments, re-running replaces unprotected `source: "transcription"`
-  clips in the active sequence. Accepted or owner-edited transcripts stay in
-  place, and new captions that overlap them are skipped. Other texts stay
+  clips in the active sequence. Fixed captions, locked transcripts and accepted
+  or owner-edited transcripts stay in place. New captions that overlap them
+  are skipped. Other texts stay
   in place. Pass `"replace": false` to skip removals.
 - The API returns `added` (inserted clips), `segments` (recognized segments)
   and `preserved` (the number of protected transcripts retained).
-- `POST /transcribe` (`{ clipId? }`) returns `{ segments: [{start, end, text}] }`
-  in timeline time WITHOUT editing — use it to preview, or when you need to
-  edit around speech (e.g. cut filler words with `removeTimeRanges`).
+- Both operations accept `sourceTrackId` or `clipId` to isolate video or
+  audio. If supplied together, the clip must belong to that track. The
+  default follows the active camera and linked microphone on the first
+  populated video track, falling back to audio for audio-only sequences.
+  Small built-in models request word alignment and can fall back to the
+  older model. The first use may download new weights. Full model IDs are
+  passed through unchanged.
 
 ### Text styling and the MTZ reel preset
 
@@ -408,6 +633,13 @@ curl -s -X POST http://127.0.0.1:7899/load-project -d '{ "path": "C:/projects/mi
   clips with missing asset references.
 
 ### Export
+
+Use **Probar MP4** in the viewer or Ctrl+K to render six seconds around
+the playhead or the first 15 seconds between I and O in the active
+sequence. It uses the last export choices, up to 4K at 60 fps, 64 MiB and
+three minutes of preparation. This short render includes stabilization,
+normalization and LUTs. The fast viewer approximates regular 3D LUTs up to
+65³ and 8 MiB using WebGL2. Review final audio levels over the full export.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7899/export -H "Content-Type: application/json" \

@@ -5,6 +5,7 @@ import { MarkerList } from '@renderer/timeline/TimelineTools'
 import { Button, IconButton, Input } from '@renderer/ui'
 import { IconAnadir, IconBajar, IconSubir } from '@renderer/ui/icons'
 import { PanelSection, PanelShell } from './PanelShell'
+import { MulticamMonitor } from './MulticamMonitor'
 
 function clock(seconds: number): string {
   const minutes = Math.floor(seconds / 60)
@@ -63,6 +64,7 @@ export function StructurePanel() {
   const sequence = useEditorStore(s => s.activeSequenceId)
   return <PanelShell title="Estructura" aside={`${markers?.length ?? 0} ${(markers?.length ?? 0) === 1 ? 'marcador' : 'marcadores'}`}>
     <div className="flex flex-col gap-5 p-3.5">
+      <PanelSection title="Multicámara"><MulticamMonitor /></PanelSection>
       <PanelSection title="Bloques de historia"><StoryPanel /></PanelSection>
       <PanelSection title="Marcadores"><MarkerList disabledReason={sequence ? 'Los marcadores son de la secuencia principal' : undefined} /></PanelSection>
     </div>

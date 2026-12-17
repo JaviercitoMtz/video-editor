@@ -1,38 +1,53 @@
 appId: dev.mtzstudios.videoeditor
 productName: Video Editor
 copyright: Copyright © 2026 MTZ Studios
+# Releases are distributed manually. The app has no auto-updater.
+publish: null
 directories:
   output: release
   buildResources: build
-files:
-  - out/**
-  - package.json
 # ffmpeg/ffprobe are native executables — they can't be spawned from inside
 # app.asar, so unpack them (bin-paths.ts rewrites the path to app.asar.unpacked).
-asarUnpack:
-  - '**/node_modules/ffmpeg-static/**'
-  - '**/node_modules/ffprobe-static/**'
-# Export fonts for libass, staged next to the burned subtitles at export time.
-extraResources:
-  - from: resources/fonts
-    to: fonts
-    filter:
-      - '**/*.ttf'
-      - '**/*.otf'
-      - 'OFL-*.txt'
-  - from: resources/reel
-    to: reel
-    filter:
-      - '*.png'
+asar:
+  unpack:
+    - '**/node_modules/ffmpeg-static/**'
+    - '**/node_modules/ffprobe-static/**'
+fileOptions:
+  files:
+    - out/**
+    - package.json
+  # Export fonts for libass, staged next to the burned subtitles at export time.
+  extraResources:
+    - from: resources/fonts
+      to: fonts
+      filter:
+        - '**/*.ttf'
+        - '**/*.otf'
+        - 'OFL-*.txt'
+    - from: resources/reel
+      to: reel
+      filter:
+        - '*.png'
 win:
   icon: build/icon.ico
   target:
     - nsis
-  extraFiles:
-    - from: scripts/render.cjs
-      to: render.cjs
-    - from: scripts/import-reel.cjs
-      to: import-reel.cjs
+  fileOptions:
+    # These dependencies ship native binaries for multiple platforms.
+    # Only the target Windows architecture can run in this application.
+    # Keep the allowlist explicit. An exclusion-only list defaults to **/*.
+    files:
+      - out/**
+      - package.json
+      - '!node_modules/ffprobe-static/bin/!(win32)/**'
+      - '!node_modules/ffprobe-static/bin/win32/!(${arch})/**'
+      - '!node_modules/onnxruntime-node/bin/*/!(win32)/**'
+      - '!node_modules/onnxruntime-node/bin/*/win32/!(${arch})/**'
+    extraFiles:
+      - from: scripts/render.cjs
+        to: render.cjs
+      - from: scripts/import-reel.cjs
+        to: import-reel.cjs
 nsis:
   artifactName: Video-Editor-Setup-${version}.${ext}
   oneClick: false

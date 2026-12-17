@@ -4,9 +4,9 @@
 // effectExprs emits the identical formula as ffmpeg expressions for the
 // export. No keyframe baking — effects compose with keyframes/transforms.
 
-import type { ClipEffect, EffectType, ProjectDocument } from '../types/document'
+import type { ClipEffect, EffectClip, EffectType, ProjectDocument } from '../types/document'
 
-// pixel: true = a pixel-level effect (glitch/blur/flash) — applied to the
+// pixel: true = a pixel-level effect applied to the
 // composited program via a timeline EffectClip, not per-clip transform math.
 // `label` is the Spanish name the editor shows everywhere (panel, timeline,
 // Properties, review). The `type` is the API and project identifier: never
@@ -21,6 +21,9 @@ export const EFFECTS: Array<{ type: EffectType; label: string; pixel?: boolean }
   { type: 'glitch', label: 'Interferencia RGB', pixel: true },
   { type: 'blur', label: 'Desenfoque', pixel: true },
   { type: 'flash', label: 'Destello', pixel: true },
+  { type: 'grayscale', label: 'Blanco y negro', pixel: true },
+  { type: 'sepia', label: 'Sepia', pixel: true },
+  { type: 'invert', label: 'Negativo', pixel: true },
   { type: 'vignette', label: 'Viñeta', pixel: true },
   { type: 'program-fade', label: 'Fundido a negro', pixel: true }
 ]
@@ -28,8 +31,16 @@ export const EFFECTS: Array<{ type: EffectType; label: string; pixel?: boolean }
 /** Visible name of each effect, by identifier. The single source of effect names. */
 export const EFFECT_LABELS = Object.fromEntries(EFFECTS.map(({ type, label }) => [type, label])) as Record<EffectType, string>
 
+const PIXEL_EFFECTS = new Set(EFFECTS.filter(effect => effect.pixel).map(effect => effect.type))
+
 export function isPixelEffect(t: EffectType): boolean {
-  return t === 'glitch' || t === 'blur' || t === 'flash' || t === 'vignette' || t === 'program-fade'
+  return PIXEL_EFFECTS.has(t)
+}
+
+// Stable sorting preserves track and clip order when two effects start together.
+export function compareTimelineEffects(a: EffectClip, b: EffectClip): number {
+  const phase = (clip: EffectClip) => clip.effect.region ? 2 : clip.effect.type === 'vignette' ? 1 : 0
+  return phase(a) - phase(b) || a.start - b.start
 }
 
 // Default frequency per effect; 0 = the effect has no frequency parameter.
@@ -43,6 +54,9 @@ export const DEFAULT_FREQ: Record<EffectType, number> = {
   glitch: 0,
   blur: 0,
   flash: 0,
+  grayscale: 0,
+  sepia: 0,
+  invert: 0,
   vignette: 0,
   'program-fade': 0
 }
@@ -71,12 +85,17 @@ const PULSE_AMP = 0.2 // extra scale
 const WIGGLE_DEG = 24 // degrees
 const GLITCH_FRAC = 0.02 // RGB channel shift, × canvas height, px
 const BLUR_SIGMA = 12 // gaussian sigma, px (CSS blur radius = sigma)
-const FLASH_GAIN = 1 // additive brightness at the flash peak
+const FLASH_GAIN = 1 // extra RGB gain at the flash peak
 const FLASH_DECAY = 0.3 // seconds from peak to nothing
+
+// At half strength invert would flatten every pixel to middle gray.
+export function defaultEffectIntensity(type: EffectType): number {
+  return type === 'grayscale' || type === 'sepia' || type === 'invert' ? 1 : 0.5
+}
 
 export function sampleEffectIntensity(e: ClipEffect, tc: number): number {
   const frames = [...(e.intensityKeyframes ?? [])].sort((a, b) => a.t - b.t)
-  if (frames.length === 0) return e.intensity ?? 0.5
+  if (frames.length === 0) return e.intensity ?? defaultEffectIntensity(e.type)
   if (tc <= frames[0].t) return frames[0].value
   const last = frames[frames.length - 1]
   if (tc >= last.t) return last.value
@@ -143,8 +162,9 @@ export function sampleEffect(
 
 export interface PixelSample {
   blur: number // gaussian sigma / CSS blur px
-  brightness: number // additive, 0 = unchanged
+  brightness: number // RGB multiplier minus one
   glitchShift: number // px of RGB channel separation
+  colorFilter?: string // native Canvas CSS filter
 }
 
 // Pixel-effect values at clip-relative time tc, for the preview compositor.
@@ -159,7 +179,12 @@ export function samplePixelEffect(e: ClipEffect, tc: number, canvasH: number): P
       out.brightness = FLASH_GAIN * i * Math.max(0, 1 - tc / FLASH_DECAY)
       break
     case 'glitch':
-      out.glitchShift = Math.max(1, Math.round(GLITCH_FRAC * canvasH * i))
+      out.glitchShift = i > 0 ? Math.max(1, Math.round(GLITCH_FRAC * canvasH * i)) : 0
+      break
+    case 'grayscale':
+    case 'sepia':
+    case 'invert':
+      if (i > 0) out.colorFilter = `${e.type}(${i})`
       break
     default:
       break
@@ -171,7 +196,7 @@ const n = (v: number): string => String(Number(v.toFixed(6)))
 
 export function effectIntensityExpr(e: ClipEffect, tc: string): string {
   const frames = [...(e.intensityKeyframes ?? [])].sort((a, b) => a.t - b.t)
-  if (frames.length === 0) return n(e.intensity ?? 0.5)
+  if (frames.length === 0) return n(e.intensity ?? defaultEffectIntensity(e.type))
   let expression = n(frames[frames.length - 1].value)
   for (let index = frames.length - 1; index > 0; index--) {
     const left = frames[index - 1]
@@ -224,26 +249,88 @@ export function effectExprs(
   }
 }
 
-// Complete ffmpeg filter (with its enable window) for a pixel effect applied
-// to the program over [start, end). Mirrors samplePixelEffect.
+// Full-strength CSS filter matrices, in sRGB. The program is opaque, so
+// alpha supplies the constant 255 needed for invert's additive term.
+const COLOR_MATRICES = {
+  grayscale: {
+    rr: 0.2126, rg: 0.7152, rb: 0.0722,
+    gr: 0.2126, gg: 0.7152, gb: 0.0722,
+    br: 0.2126, bg: 0.7152, bb: 0.0722
+  },
+  sepia: {
+    rr: 0.393, rg: 0.769, rb: 0.189,
+    gr: 0.349, gg: 0.686, gb: 0.168,
+    br: 0.272, bg: 0.534, bb: 0.131
+  },
+  invert: { rr: -1, ra: 1, gg: -1, ga: 1, bb: -1, ba: 1 },
+  flash: { rr: 1 + FLASH_GAIN, gg: 1 + FLASH_GAIN, bb: 1 + FLASH_GAIN }
+}
+
+// Evaluate native filter options once per frame. sendcmd and the filtergraph
+// each consume an escaping level before the expression parser sees commas.
+function animatedFilter(name: string, index: number, start: number, end: number, options: Record<string, string>): string {
+  const target = `${name}@fx${index}`
+  const commands = Object.entries(options).map(([key, expr]) =>
+    `[expr] ${target} ${key} ${expr.replaceAll(',', '\\\\,')}`
+  )
+  // sendcmd compares microsecond timestamps. Include a small margin around
+  // fractional frame boundaries. The filter's enable guard owns visibility.
+  const interval = `${n(Math.max(0, start - 0.00001))}-${n(end + 0.00001)}`
+  return `sendcmd=c='${interval} ${commands.join(',')}',${target}=`
+}
+
+// Complete FFmpeg filter for [start, end). Only animated effects need
+// runtime commands. Each targets its own filter, including overlapping FX.
 export function pixelEffectFilter(
   e: ClipEffect,
   start: number,
   end: number,
   canvasH: number,
-  effectStart = start
+  index = 0,
+  guard = `gte(t,${start})*lt(t,${end})`,
+  time = 'T'
 ): string | null {
-  const i = e.intensity ?? 0.5
-  const enable = `:enable='between(t,${n(start)},${n(end)})'`
+  const i = e.intensity ?? defaultEffectIntensity(e.type)
+  const animated = !!e.intensityKeyframes?.length
+  if (!animated && i === 0) return null
+  const elapsed = `(${time}-${start})`
+  const intensity = effectIntensityExpr(e, elapsed)
+  const enable = `enable='${guard}'`
   switch (e.type) {
-    case 'blur':
-      return `gblur=sigma=${n(BLUR_SIGMA * i)}${enable}`
-    case 'glitch': {
-      const d = Math.max(1, Math.round(GLITCH_FRAC * canvasH * i))
-      return `rgbashift=rh=${d}:bh=${-d}${enable}`
+    case 'blur': {
+      if (!animated) return `gblur=sigma=${n(BLUR_SIGMA * i)}:${enable}`
+      const sigma = `${BLUR_SIGMA}*(${intensity})`
+      return animatedFilter('gblur', index, start, end, { sigma, sigmaV: sigma }) + enable
     }
-    case 'flash':
-      return `eq=brightness='${n(FLASH_GAIN * i)}*max(0,1-(t-${n(effectStart)})/${n(FLASH_DECAY)})'${enable}`
+    case 'glitch': {
+      if (!animated) {
+        const d = samplePixelEffect(e, 0, canvasH).glitchShift
+        return `rgbashift=rh=${-d}:gh=${d}:bh=${d}:${enable}`
+      }
+      const d = `if(gt(${intensity},0),max(1,round(${n(GLITCH_FRAC * canvasH)}*(${intensity}))),0)`
+      return animatedFilter('rgbashift', index, start, end, { rh: `-${d}`, gh: d, bh: d }) + enable
+    }
+    case 'grayscale':
+    case 'sepia':
+    case 'invert':
+    case 'flash': {
+      const amount = e.type === 'flash'
+        ? `(${intensity})*max(0,1-${elapsed}/${FLASH_DECAY})`
+        : intensity
+      const options: Record<string, string> = {}
+      const dynamic = animated || e.type === 'flash'
+      for (const [key, value] of Object.entries(COLOR_MATRICES[e.type])) {
+        const identity = key[0] === key[1] ? 1 : 0
+        const delta = value - identity
+        options[key] = dynamic ? `${identity}+(${n(delta)})*(${amount})` : n(identity + delta * i)
+      }
+      const mixer = dynamic
+        ? animatedFilter('colorchannelmixer', index, start, end, options)
+        : `colorchannelmixer=${Object.entries(options).map(([k, v]) => `${k}=${v}`).join(':')}:`
+      // Use rounded YUV→RGB conversion to avoid darkening the program on
+      // entry to the RGB chain, including frames where the mixer is off.
+      return `scale=flags=accurate_rnd+full_chroma_int,format=rgba,${mixer}${enable}`
+    }
     default:
       return null
   }
@@ -265,39 +352,4 @@ export function vignetteAlphaExpr(e: ClipEffect, start: number): string {
   ].join('+')
   const intensity = effectIntensityExpr(e, `(T-(${start}))`)
   return `st(0,${radius});255*(${alpha})*(${intensity})`
-}
-
-// Pixel filters such as gblur and rgbashift do not accept a per-frame
-// expression for every parameter. Bake an automated intensity curve into
-// short enabled slices; the preview remains continuous and export closely
-// follows it without changing the surrounding timeline.
-export function pixelEffectFilters(
-  e: ClipEffect,
-  start: number,
-  end: number,
-  canvasH: number
-): string[] {
-  const frames = e.intensityKeyframes ?? []
-  if (frames.length === 0) {
-    const filter = pixelEffectFilter(e, start, end, canvasH)
-    return filter ? [filter] : []
-  }
-  const duration = Math.max(0, end - start)
-  const slices = Math.max(1, Math.min(90, Math.ceil(duration * 12)))
-  const step = duration / slices
-  const filters: string[] = []
-  for (let index = 0; index < slices; index++) {
-    const localStart = index * step
-    const localEnd = index === slices - 1 ? duration : (index + 1) * step
-    const intensity = sampleEffectIntensity(e, (localStart + localEnd) / 2)
-    const filter = pixelEffectFilter(
-      { ...e, intensity, intensityKeyframes: undefined },
-      start + localStart,
-      start + localEnd,
-      canvasH,
-      start
-    )
-    if (filter) filters.push(filter)
-  }
-  return filters
 }

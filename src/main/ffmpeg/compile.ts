@@ -10,7 +10,6 @@ import type {
   FileAsset,
   Keyframe,
   EffectTrack,
-  EffectClip,
   AudioProcessing,
   ScalarKeyframe,
   TrackState
@@ -18,9 +17,10 @@ import type {
 import { projectDuration, clipTimelineDuration, clipSpeed } from '@shared/document/ops'
 import { piecewiseExpr, varies } from '@shared/document/keyframes'
 import { isStillAsset } from '@shared/document/visual-source'
-import { effectExprs, effectIntensityExpr, isPixelEffect, pixelEffectFilters, programFades, vignetteAlphaExpr } from '@shared/document/effects'
+import { compareTimelineEffects, effectExprs, effectIntensityExpr, isPixelEffect, pixelEffectFilter, programFades, vignetteAlphaExpr } from '@shared/document/effects'
 import { dbToGain } from '@shared/document/audio'
-import { censorshipPixels, censorshipStrength } from '@shared/document/censorship'
+import { maskFilters } from './mask-filters'
+import { SOURCE_AUDIO_CLOCK } from './audio-clock'
 import { videoGamma } from '@shared/document/color'
 import { dissolvePreroll, videoDuration, videoSpeed } from '@shared/document/video-timing'
 
@@ -478,18 +478,19 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       const input = entry.asset.type === 'image' ? `[still${entry.index}]` : `[${entry.index}:v]`
       splitFilters.push(`${input}split=${entry.videoUses}${labels}`)
     }
-    if (entry.audioUses > 1) {
+    if (entry.audioUses > 0) {
       const labels = Array.from({ length: entry.audioUses }, (_, index) => `[src${entry.index}a${index}]`).join('')
-      splitFilters.push(`[${entry.index}:a]asplit=${entry.audioUses}${labels}`)
+      const split = entry.audioUses > 1 ? `,asplit=${entry.audioUses}` : ''
+      splitFilters.push(`[${entry.index}:a]${SOURCE_AUDIO_CLOCK}${split}${labels}`)
     }
   }
   const takeInput = (asset: Asset, stream: InputStream): string => {
     if (asset.type === 'color') throw new Error('A solid color has no file streams')
     const entry = inputEntries.get(inputKey(asset))
     if (!entry) throw new Error(`Internal export error: unregistered input ${asset.path}`)
-    const uses = stream === 'v' ? entry.videoUses : entry.audioUses
-    const next = stream === 'v' ? entry.nextVideo++ : entry.nextAudio++
-    return uses > 1 || asset.type === 'image' ? `[src${entry.index}${stream}${next}]` : `[${entry.index}:${stream}]`
+    if (stream === 'a') return `[src${entry.index}a${entry.nextAudio++}]`
+    if (entry.videoUses === 1 && asset.type !== 'image') return `[${entry.index}:v]`
+    return `[src${entry.index}v${entry.nextVideo++}]`
   }
 
   const sourceOffset = (asset: Asset): number =>
@@ -644,7 +645,9 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
 
   if (total > cursor) pushFiller(cursor, total)
 
-  filters.push(`${videoSegments.join('')}concat=n=${videoSegments.length}:v=1:a=0,setpts=N/(${fps}*TB)[vc]`)
+  // Concat outputs microsecond timestamps. Use an exact frame clock before
+  // compositing so masks at the canvas rate cannot duplicate the last frame.
+  filters.push(`${videoSegments.join('')}concat=n=${videoSegments.length}:v=1:a=0,settb=1/${fps},setpts=N[vc]`)
   filters.push(`${audioSegments.join('')}concat=n=${audioSegments.length}:v=0:a=1,asetpts=N/SR/TB[ac]`)
 
   let vCur = '[vc]'
@@ -782,27 +785,22 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
   // later, so it stays unaffected — same as the preview). Pixel effects are
   // plain filters gated by enable=; motion effects wrap the program in the
   // same animated scale/rotate/overlay chain as clips, with every expression
-  // multiplied by a between() guard so it is the identity outside the window.
-  const effectPhase = (clip: EffectClip): number => clip.effect.region ? 2 : clip.effect.type === 'vignette' ? 1 : 0
+  // guarded by the same half-open frame range. The concat time base is in
+  // microseconds, so a raw timestamp can be just below an exact frame cut.
   const effectClips = doc.tracks
     .filter((t): t is EffectTrack => t.kind === 'effect' && !t.hidden)
     .flatMap((t) => t.clips)
-    .filter((c) => c.end - c.start > 1e-3)
-    .sort((a, b) => effectPhase(a) - effectPhase(b) || a.start - b.start)
+    .filter((c) => timelineFrame(c.end) > timelineFrame(c.start))
+    .sort(compareTimelineEffects)
   effectClips.forEach((fx, q) => {
     if (fx.effect.type === 'program-fade') return
-    const s = Number(fx.start.toFixed(4))
-    const e = Number(fx.end.toFixed(4))
+    const { start: s, end: e } = fx
+    const frame = `round(t*${fps})`
+    const g = `gte(${frame},${timelineFrame(s)})*lt(${frame},${timelineFrame(e)})`
     if (fx.effect.region) {
-      const r = censorshipPixels(fx.effect.region, W, H)
-      const strength = censorshipStrength(fx.effect, H)
-      filters.push(`${vCur}split=2[censorbase${q}][censorsrc${q}]`)
-      const crop = `crop=${r.width}:${r.height}:${r.x}:${r.y}:exact=1`
-      const censor = fx.effect.region.mode === 'pixelate'
-        ? `${crop},scale=${Math.max(1, Math.ceil(r.width / strength.block))}:${Math.max(1, Math.ceil(r.height / strength.block))}:flags=neighbor,scale=${r.width}:${r.height}:flags=neighbor`
-        : `gblur=sigma=${strength.sigma.toFixed(4)},${crop}`
-      filters.push(`[censorsrc${q}]${censor},setsar=1[censorpatch${q}]`)
-      filters.push(`[censorbase${q}][censorpatch${q}]overlay=x=${r.x}:y=${r.y}:enable='gte(t,${s})*lt(t,${e})':shortest=1[vfx${q}]`)
+      filters.push(...maskFilters(vCur, q, fx.effect, fx.effect.region, s, doc.canvas, {
+        first: timelineFrame(s), end: timelineFrame(e), enabled: g
+      }))
       vCur = `[vfx${q}]`
       return
     }
@@ -817,20 +815,22 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
         `color=c=black:s=${W}x${H}:r=${fps},format=yuva420p,${maskTiming},` +
         `geq=lum=16:cb=128:cr=128:a='${vignetteAlphaExpr(fx.effect, fx.start)}'[vigmask${q}]`
       )
-      filters.push(`${vCur}[vigmask${q}]overlay=enable='${window(fx.start, fx.end)}'[vfx${q}]`)
+      filters.push(`${vCur}[vigmask${q}]overlay=enable='${g}'[vfx${q}]`)
       vCur = `[vfx${q}]`
       return
     }
     if (isPixelEffect(fx.effect.type)) {
-      pixelEffectFilters(fx.effect, s, e, H).forEach((filter, slice) => {
-        filters.push(`${vCur}${filter}[vfx${q}_${slice}]`)
-        vCur = `[vfx${q}_${slice}]`
-      })
+      const filter = pixelEffectFilter(fx.effect, s, e, H, q, g, `round(T*${fps})/${fps}`)
+      if (filter) {
+        filters.push(`${vCur}${filter}[vfx${q}]`)
+        vCur = `[vfx${q}]`
+      }
       return
     }
-    const eff = effectExprs(fx.effect, `(t-${s})`, e - s, H)
-    const g = `between(t,${s},${e})`
-    let chain = `${vCur}format=yuva420p`
+    const eff = effectExprs(fx.effect, `(${frame}/${fps}-${s})`, e - s, H)
+    // Match the black background's exact frame clock. With concat's
+    // microsecond time base, overlay=shortest can drop the last frame.
+    let chain = `${vCur}settb=1/${fps},setpts=N,format=yuva420p`
     if (eff.rot) {
       const rad = Number((Math.PI / 180).toFixed(6))
       chain += `,rotate=a='((${eff.rot})*${rad})*${g}':ow='hypot(iw,ih)':oh='hypot(iw,ih)':c=black@0`
@@ -880,7 +880,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
     filters.push(
       `${audioSource}atrim=start=${clip.inPoint}:end=${clip.outPoint},asetpts=PTS-STARTPTS` +
         `${atempoChain(clipSpeed(clip))}${fades}` +
-        `${audioProcessingChain(clip.audio, clip.volumeKeyframes, clip.volume, ownerTrack)},` +
+        `${audioProcessingChain(clip.audio, clip.volumeKeyframes, clip.volume ?? 1, ownerTrack)},` +
         `aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,` +
         `adelay=${delayMs}|${delayMs}[am${j}]`
     )

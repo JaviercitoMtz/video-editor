@@ -355,6 +355,18 @@ describe('document ops', () => {
     expect(doc.canvas).toMatchObject({ width: 1920, height: 1080, fps: 30 })
   })
 
+  it('preserves omitted track mix values and clamps explicit values when reopening', () => {
+    const fresh = createProject({ name: 'p', width: 1280, height: 720 })
+    const doc = addTrack(addTrack(fresh, 'text'), 'effect')
+    expect(JSON.stringify(normalizeProjectDocument(doc))).toBe(JSON.stringify(doc))
+    const legacy = structuredClone(doc)
+    Object.assign(legacy.tracks[0], { gain: 3, pan: -4 })
+    Object.assign(legacy.tracks[1], { gain: Number.NaN, pan: Number.POSITIVE_INFINITY })
+    const loaded = normalizeProjectDocument(legacy)
+    expect(loaded.tracks[0]).toMatchObject({ gain: 2, pan: -1 })
+    expect(loaded.tracks[1]).toMatchObject({ gain: 1, pan: 0 })
+  })
+
   it('normalizes legacy defaults and removes dangling nested sequence metadata', () => {
     const current = baseDoc()
     const legacy = structuredClone(current)
@@ -1164,6 +1176,41 @@ describe('removeTimeRanges', () => {
   }
   const kinds = (doc: ProjectDocument, kind: string) =>
     doc.tracks.find((t) => t.kind === kind)!.clips as VideoClip[]
+
+  it('keeps existing one-frame clips before, after and outside the selected sequence', () => {
+    const doc = structuredClone(fullDoc())
+    const text = doc.tracks.find(t => t.kind === 'text')!
+    const title = text.clips[0]
+    const frame = 1 / 30
+    text.clips = [
+      { ...title, id: 'early', start: 0, end: frame },
+      { ...title, id: 'side', sequenceId: 'other', start: 2, end: 2 + frame },
+      { ...title, id: 'late', start: 5, end: 5 + frame }
+    ]
+    const cut = removeTimeRanges(doc, [{ start: 2, end: 3 }], null)
+    const result = cut.tracks.find(t => t.kind === 'text')!.clips
+    expect(result).toHaveLength(3)
+    expect(result[0]).toBe(text.clips[0])
+    expect(result[1]).toBe(text.clips[1])
+    expect(result[2]).toMatchObject({ id: 'late', start: 4, end: 4 + frame })
+  })
+
+  it('discards only freshly trimmed slivers and keeps the minimum duration at a decimal boundary', () => {
+    const cut = removeTimeRanges(fullDoc(), [{ start: 0.02, end: 9.95 }])
+    expect(kinds(cut, 'video')).toHaveLength(1)
+    expect(kinds(cut, 'video')[0]).toMatchObject({ inPoint: 9.95, outPoint: 10 })
+    expect(kinds(cut, 'audio')).toHaveLength(1)
+    const trimmed = removeTimeRanges(fullDoc(), [{ start: 4.01, end: 6 }])
+    expect(kinds(trimmed, 'text')).toHaveLength(0)
+  })
+
+  it('leaves document identity and markers intact for an out-of-range or out-of-sequence cut', () => {
+    const doc = { ...fullDoc(), markers: [{ id: 'mark', time: 1, label: 'Inicio' }] }
+    expect(removeTimeRanges(doc, [{ start: 10, end: 12 }])).toBe(doc)
+    expect(removeTimeRanges(doc, [{ start: 0, end: 1 }], 'other')).toBe(doc)
+    const changed = removeTimeRanges(doc, [{ start: 0, end: 0.25 }])
+    expect(changed.markers?.[0].time).toBe(0.75)
+  })
 
   it('cuts a mid-clip range and keeps video/audio in sync', () => {
     const doc = removeTimeRanges(fullDoc(), [{ start: 2, end: 3 }])

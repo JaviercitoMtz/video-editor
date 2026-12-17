@@ -42,6 +42,7 @@ su repositorio.
 
 | Modelo | Repositorio | Para qué |
 |---|---|---|
-| Whisper tiny, base, small, medium | `onnx-community/whisper-<tamaño>-ONNX` | Transcripción. OpenAI publica Whisper con licencia MIT. |
+| Whisper tiny, base, small, medium | `onnx-community/whisper-<tamaño>_timestamped` | Transcripción con tiempos por palabra. OpenAI publica Whisper con licencia MIT. |
+| Whisper tiny, base, small, medium (respaldo) | `onnx-community/whisper-<tamaño>-ONNX` | Transcripción por frases si ya está en caché y el modelo con tiempos por palabra no se puede descargar |
 | Whisper large-v3-turbo | `onnx-community/whisper-large-v3-turbo_timestamped` | Transcripción en WebGPU |
 | WavLM Base+ de verificación de hablante | `Xenova/wavlm-base-plus-sv` | Distinguir a quienes hablan, cuando se pide |

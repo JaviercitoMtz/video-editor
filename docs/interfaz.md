@@ -330,7 +330,10 @@ primitivo nuevo: es un diálogo propio (`role="dialog"`, `aria-modal`) con un
 | Evento | `detail` | Quién lo escucha |
 |---|---|---|
 | `editor:panel` | `medios`, `textos`, `efectos`, `audio`, `revision`, `estructura` | `Layout` (abre ese panel del riel) |
-| `editor:action` | `abrir`, `abrir-reel`, `guardar`, `guardar-como`, `recuperar`, `exportar`, `exportar-rapido`, `atajos`, `ajustes`, `buscar` | `TopBar`, `ExportButton`, `ShortcutHelp`, `SettingsButton`, `ActionSearch` (con `useAppAction`) |
+| `editor:action` | `abrir`, `abrir-reel`, `guardar`, `guardar-como`, `recuperar`, `exportar`, `exportar-rapido`, `atajos`, `ajustes`, `buscar`, `ajustar-zoom`, `importar-subtitulos`, `exportar-subtitulos`, `pegar-atributos`, `seguir-sujeto` | Cada herramienta escucha su propia acción con `useAppAction`. |
+| `editor:transcript` | Sin datos | `openTranscriptEditor` abre Textos y conserva la solicitud hasta que el panel esté montado. |
+| `editor:reference-preview` | Sin datos | `openReferencePreview` pide al visor la prueba de MP4. |
+| `editor:text-tab` | `titulos`, `subtitulos`, `lista` | `TextsPanel`. La función `openTextTab` abre el panel y lleva el foco a la herramienta. |
 | `editor:source` | id del medio | `Layout` (visor de origen) |
 | `editor:reveal-clip` | id del clip | `Timeline` (desplaza hasta el clip) |
 
@@ -347,7 +350,13 @@ primitivo nuevo: es un diálogo propio (`role="dialog"`, `aria-modal`) con un
 |---|---|---|---|
 | Panel izquierdo | 320 px | 272 px | 220–480 px |
 | Propiedades | 360 px | 312 px | 260–520 px |
-| Línea de tiempo | 40 vh (44 vh en proyectos horizontales) | igual | 22–65 vh |
+| Línea de tiempo | 40 vh (44 vh en proyectos horizontales) | igual | Hasta 65 vh según altura disponible |
+
+Al ampliar la interfaz, `timelineLimits` reserva espacio para la barra de
+48 px, el separador y 158 px de herramientas. El mínimo de la línea de
+tiempo se ajusta entre 22 y 31 vh. Volver al tamaño anterior recupera el
+porcentaje guardado. Si Propiedades dispone de 300 px de alto o menos,
+la cabecera y los controles se desplazan juntos.
 
 - Los tamaños por defecto cambian a partir de 1700 px de ancho. El visor nunca
   baja de 320 px: los paneles ceden.
@@ -365,23 +374,132 @@ primitivo nuevo: es un diálogo propio (`role="dialog"`, `aria-modal`) con un
 
 ### Riel y paneles
 
-`app/PanelRail.tsx`: `tablist` vertical «Riel de paneles»; cada pestaña tiene
-icono de 20 px y etiqueta. ↑/↓, Inicio y Fin cambian de panel; clic en la
-pestaña del panel abierto lo pliega. El panel es un `tabpanel` con el nombre de
-su pestaña. Revisión lleva el número de piezas del agente en `pendiente`.
+En `app/PanelRail.tsx` el «Riel de paneles» es un `tablist` vertical.
+↑/↓, Inicio y Fin cambian de panel. Un clic en la pestaña abierta lo pliega.
+Cada panel es un `tabpanel` con el nombre de su pestaña. Revisión muestra
+cuántas piezas del agente quedan pendientes.
+
+La altura libre determina el tamaño por pestaña. Con 52 o 40 px se ven el
+icono y la etiqueta. Con 32 o 24 px se ve el icono y se conserva el nombre
+para el lector de pantalla y la ayuda con el atajo. Si tampoco cabe la
+opción de 24 px, el riel se desplaza para mantener visible el foco.
 
 | Id | Pestaña | Contenido |
 |---|---|---|
 | `medios` | Medios (Alt+1) | Subpestañas Proyecto (importar, búsqueda, chips de tipo, cuadrícula; menú ⋯ por medio) y Visor de origen. |
-| `textos` | Textos (Alt+2) | Subtítulos automáticos, Estilo de todos los subtítulos, lista filtrable, Edición en lote…, «+ Texto». |
-| `efectos` | Efectos (Alt+3) | Búsqueda, duración, Movimiento, Imagen y Censura. |
+| `textos` | Textos (Alt+2) | Títulos, Subtítulos y Lista. El botón «+ Texto» crea un texto sencillo desde las tres pestañas. |
+| `efectos` | Efectos (Alt+3) | Búsqueda sin tildes, duración, favoritos, preajustes, Movimiento, Imagen y Censura. |
 | `audio` | Audio (Alt+4) | Mezcla por pista, Quitar silencios, Música y sonidos. |
 | `revision` | Revisión (Alt+5) | `AgentClipsPanel`. |
-| `estructura` | Estructura (Alt+6) | Bloques de historia y marcadores. |
+| `estructura` | Estructura (Alt+6) | Monitor multicámara, bloques de historia y marcadores. |
 
 Cada panel usa `panels/PanelShell.tsx` (`PanelShell`, `PanelCard`,
 `PanelSection`): título de 15 px con un dato corto al lado y acciones a la
 derecha, contenido que se desplaza por dentro, sin desplazamiento lateral.
+
+### Crear y reutilizar ajustes
+
+- **Textos ▸ Títulos** ofrece Título de apertura, Nombre y cargo, Capítulo y
+  Aviso. Cada tarjeta ofrece una vista previa estática (`.title-sample`). Al
+  pulsarla, el clip queda seleccionado en el cabezal para editarlo en
+  Propiedades. Si todas las pistas de texto están bloqueadas, se explica
+  cómo habilitar la acción.
+- **Textos ▸ Subtítulos** abre las herramientas de transcripción y de
+  intercambio. Importar permite contar desde cero o desde el cabezal.
+  Crea una pista nueva y Ctrl+Z deshace la importación. Los subtítulos
+  importados son fijos y se conservan al transcribir de nuevo. Exportar
+  guarda texto y tiempos de las pistas visibles de la secuencia activa en
+  SRT o WebVTT. Se puede elegir una pista o incluir también títulos. La
+  tipografía, los colores y las animaciones se conservan en el proyecto.
+- **Textos ▸ Lista** reúne los filtros y la edición en lote. El filtro
+  Subtítulos incluye tanto fijos como transcritos. Dentro de una secuencia
+  anidada, la lista y los cambios de estilo se limitan a esa secuencia.
+- **Pegar atributos** se abre con Ctrl+Alt+V, desde el menú del clip o con
+  Ctrl+K. Con el foco en la línea de tiempo, copia un clip con Ctrl+C,
+  selecciona los destinos y pulsa Ctrl+Alt+V. Al escribir en un campo,
+  los atajos de montaje se suspenden. El diálogo indica cuántos clips
+  se cambiarán y deja elegir grupos de ajustes.
+  Excluye el origen, otros tipos, pistas bloqueadas y zonas de censura.
+  Los puntos y fotogramas clave se adaptan a la duración del destino. Un
+  Ctrl+Z deshace el pegado en todos los destinos.
+- **Efectos ▸ Imagen** incluye Blanco y negro, Sepia y Negativo con
+  intensidad animable. Actúan antes de los textos. Fundido a negro también
+  cambia títulos y subtítulos. Ctrl+K inserta un efecto de un segundo por
+  nombre. El panel permite elegir otra duración antes de colocarlo.
+- **Proponer edición con IA** calcula la duración de la secuencia abierta.
+  Si una propuesta dejaría el montaje sin medios, se explica por qué no
+  puede aplicarse. Para cambiar el formato del lienzo hay que volver a la
+  línea de tiempo principal.
+
+### Editar por transcripción
+
+Abre **Textos ▸ Subtítulos ▸ Editar por transcripción**. El diálogo usa
+los subtítulos y las frases guardadas del visor de origen para la secuencia
+abierta. **Transcribir con Whisper** permite trabajar sin crear subtítulos.
+En **Origen de la voz**, Automático sigue la cámara activa y su micrófono
+vinculado. Escoge una pista concreta para aislar una voz. El primer uso del
+modelo de palabras puede requerir descargarlo.
+
+Busca una frase y usa Intro o Mayús+Intro para recorrer coincidencias.
+Arrastra sobre las palabras o amplía la selección con Mayús y las flechas.
+La etiqueta distingue **Por palabra** de **Segmento completo** cuando faltan
+tiempos fiables. **Oír original** y **Escuchar empalme** permiten comparar
+el audio. **Cortar y cerrar hueco** recorta todas las pistas de la secuencia,
+incluidas las pausas intermedias. Ctrl+Z recupera el montaje. El diálogo
+explica si el corte afectaría a pistas bloqueadas, clips aceptados o palabras
+parciales. Si cambia el proyecto, vuelve a abrir la transcripción.
+
+### Sincronizar y cortar entre cámaras
+
+Selecciona tomas de vídeo en pistas distintas y abre **Estructura ▸
+Multicámara**. Si ya coinciden en el tiempo, pulsa **Crear multicámara**.
+Para ajustar la sincronía, marca **Recortar al tramo común y sincronizar**.
+Los desfases se expresan en segundos de cada fuente. **Sincronizar por
+sonido** propone valores editables para 2–9 cámaras comparando el audio
+con la cámara 1. Analiza hasta 45 s del montaje y 90 s de cada fuente, con
+pasos de 10 ms. La confianza expresa la correlación del sonido. Ante
+silencio o coincidencias ambiguas, ajusta a mano.
+
+Revisa la duración común antes de pulsar **Recortar y agrupar**. Un clic
+en otra toma o las teclas 1–9 con foco en el monitor cortan en el cabezal,
+también durante la reproducción. El sonido vinculado cambia con la cámara.
+Una voz o música independiente continúa. Cada corte se puede deshacer.
+
+### Seguir un sujeto
+
+Selecciona un texto, una zona de censura o un gráfico en una pista superior.
+Abre **Seguir sujeto** desde Propiedades o Ctrl+K. Elige inicio del clip o
+cabezal y un tramo de hasta 60 s. Dibuja un marco alrededor de un detalle
+con contraste. Mayús y arrastre dibujan otro marco. El teclado permite mover
+con flechas y redimensionar con Mayús y flechas. También hay campos en
+porcentaje. La muestra mide como máximo 480 px de lado y el detalle debe
+ocupar al menos 8 px por eje.
+
+Revisa la ruta y prueba la posición encima, centrada o a la distancia
+inicial. El análisis local compara hasta 15 muestras por segundo. Si pierde
+el sujeto, indica el instante y pide confirmar el uso de los puntos
+parciales. Revisa **todo** el tramo de una censura. Corrige sus puntos o
+vuelve a analizar desde el cabezal si aparece un hueco. El montaje solo
+cambia al aplicar. Ctrl+Z restaura la trayectoria anterior.
+
+En **Animación ▸ Posición**, **Fijar punto de texto** guarda la posición en
+el cabezal. Ajusta X e Y de cada punto y salta al anterior o siguiente. Los
+controles de posición base desplazan el recorrido completo. **Pegar
+atributos ▸ Trayectoria del texto** adapta los tiempos a otro título.
+
+### Probar el resultado de exportación
+
+**Probar MP4** está en el visor, en los avisos de imagen y audio y en Ctrl+K.
+Usa los últimos ajustes de exportación en la secuencia abierta. Genera seis
+segundos alrededor del cabezal o hasta quince segundos desde I si las marcas
+I y O delimitan un intervalo válido. Admite hasta 4K, 60 fps, 64 MiB y tres
+minutos de preparación. Se puede cancelar, pausar, buscar y volver a generar.
+Al cerrar se descarta la prueba.
+
+El visor rápido aproxima las LUT 3D regulares de hasta 65³ y 8 MiB con
+WebGL2. Para comprobar el color, el movimiento estabilizado y la mezcla con
+normalización, ecualizador o compresor, reproduce el MP4 de prueba. Para
+valorar el nivel sonoro del programa completo, escucha la exportación final.
 
 ### Eventos públicos
 
@@ -399,8 +517,10 @@ Constantes y ayuda en `app/editor-events.ts` (`PANEL_IDS`, `PANEL_EVENT`, `SOURC
 `player/CanvasOverlay.tsx` («Edición en el visor», `role="group"`, enfocable con
 `tabIndex=-1`) dibuja encima de la imagen, sin tocar el render.
 
-- **Censura**: con una censura seleccionada y el cabezal en su tramo, su
-  rectángulo (borde `acc`, el mismo recorte que `censorshipPixels`) se mueve
+- **Censura** permite elegir rectángulo o elipse en Propiedades ▸ Zona.
+  Los puntos de posición y tamaño se interpolan linealmente. Al editar una
+  trayectoria se actualiza el punto del cabezal. Con una censura
+  seleccionada y el cabezal en su tramo, su marco se mueve
   arrastrando dentro y cambia de tamaño con 8 tiradores (10 px visibles, 24 px
   de zona activa). Es un `group` enfocable con `aria-roledescription="zona de
   censura"` y nombre «Zona de censura: izquierda 20 %, arriba 30 %…»; flechas
@@ -481,4 +601,6 @@ Constantes y ayuda en `app/editor-events.ts` (`PANEL_IDS`, `PANEL_EVENT`, `SOURC
   tamaño y Encuadre plegadas.
 - **Miniaturas de efectos** (`.effect-preview--<tipo>` en `index.css`): cada efecto
   tiene una pose fija distinta (se ve con movimiento reducido y en capturas) y un
-  bucle corto solo con `prefers-reduced-motion: no-preference`.
+  bucle corto solo con `prefers-reduced-motion: no-preference`. Las tarjetas
+  de color (`.effect-preview--color`) son estáticas y comparan la imagen
+  original a la izquierda con el resultado a la derecha.

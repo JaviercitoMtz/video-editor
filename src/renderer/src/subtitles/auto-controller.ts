@@ -43,7 +43,7 @@ export const useAutoSubtitleController = create<SubtitleController>((set, get) =
         onStatus: status => set({ status })
       })
       set({ status: segments.length === 0 ? 'No se detectó voz' : preserved > 0
-        ? `Se conservaron ${preserved} subtítulos que ya habías aceptado o retocado`
+        ? `Se conservaron ${preserved} subtítulos fijos, bloqueados, aceptados o retocados.`
         : null })
     } catch (error) {
       // The shared builder reports errors in English for the API.
@@ -51,7 +51,7 @@ export const useAutoSubtitleController = create<SubtitleController>((set, get) =
       const status = error instanceof EditorConflict
         ? 'Cambió el proyecto o la secuencia. Vuelve a generar los subtítulos.'
         : /No video (track|clips)|Clip not found/.test(message)
-          ? 'No hay video en la pista principal para transcribir.'
+          ? 'No hay vídeo o audio para transcribir en esta secuencia.'
           : `No se pudieron generar los subtítulos. Detalle técnico: ${message}`
       set({ status, failed: true })
     } finally {

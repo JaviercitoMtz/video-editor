@@ -31,6 +31,15 @@ describe('searchActions', () => {
     expect(names('eliminar')).toEqual(expect.arrayContaining(['Borrar', 'Borrar y cerrar hueco']))
   })
 
+  it('finds editable templates, effects and caption file workflows by everyday terms', () => {
+    expect(names('nombre cargo')[0]).toBe('Añadir Nombre y cargo')
+    expect(names('vineta')[0]).toBe('Añadir Viñeta (1 s)')
+    expect(names('efecto antiguo')[0]).toBe('Añadir Sepia (1 s)')
+    expect(names('importar srt')[0]).toBe('Importar subtítulos')
+    expect(names('guardar vtt')[0]).toBe('Exportar subtítulos')
+    expect(names('edicion en lote')[0]).toBe('Ver lista de textos')
+  })
+
   it('needs every word of the query, in any order', () => {
     expect(names('hueco borrar')[0]).toBe('Borrar y cerrar hueco')
     expect(names('borrar hueco')).not.toContain('Borrar')

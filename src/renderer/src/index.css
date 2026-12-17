@@ -44,6 +44,18 @@ body {
   text-rendering: optimizeLegibility;
 }
 
+.properties-pane {
+  container: properties / size;
+}
+
+/* In short windows the header, review strip and actions can use more than
+   the entire pane. Scroll them with the fields instead of clipping the tabs. */
+@container properties (max-height: 300px) {
+  .clip-inspector { height: auto; }
+  .inspector-tabs,
+  .inspector-tabs > [role='tabpanel'] { flex: none; }
+}
+
 /* Numbers and times keep their width while they change. */
 input[type='number'],
 kbd,
@@ -65,11 +77,11 @@ button,
 [role='button'],
 select,
 input[type='range'] {
+  /* An enabled control must regain full text contrast in its first frame. */
   transition:
     background-color 160ms ease,
     border-color 160ms ease,
     color 160ms ease,
-    opacity 160ms ease,
     transform 100ms ease;
 }
 
@@ -200,6 +212,55 @@ input[type='checkbox'] {
   position: absolute;
   inset: 0;
   background: linear-gradient(90deg, transparent 15%, #000c 65%, #000 100%);
+}
+
+/* Colour effects: a still split. The left half is the untouched scene, the
+   right half shows the result, so the change reads without motion. The scene
+   takes muted hues from the status tokens so the tile stays calm. */
+.effect-preview--color .effect-preview__frame {
+  --fx-band: 42%;
+  background: linear-gradient(90deg,
+    color-mix(in srgb, var(--danger) var(--fx-band), var(--bg0)) 0 25%,
+    color-mix(in srgb, var(--warn) var(--fx-band), var(--bg0)) 25% 50%,
+    color-mix(in srgb, var(--ok) var(--fx-band), var(--bg0)) 50% 75%,
+    color-mix(in srgb, var(--acc) var(--fx-band), var(--bg0)) 75%);
+}
+.effect-preview--color .effect-preview__subject {
+  border-color: var(--tx1);
+  background: rgb(10 12 15 / 0.55);
+  box-shadow: none;
+}
+.effect-preview--color .effect-preview__frame::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 0 50%;
+  border-left: 1px solid var(--tx1);
+}
+.effect-preview--grayscale .effect-preview__frame::after { backdrop-filter: grayscale(1); }
+.effect-preview--sepia .effect-preview__frame::after { backdrop-filter: sepia(1); }
+.effect-preview--invert .effect-preview__frame::after { backdrop-filter: invert(1); }
+
+/* Títulos listos (Textos): a small dark frame with the title drawn in its
+   own face and placement. Container units size the text to the card. */
+.title-sample {
+  container-type: inline-size;
+  display: flex;
+  height: 46px;
+  overflow: hidden;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background:
+    linear-gradient(90deg, transparent 49%, rgb(255 255 255 / 0.05) 50%, transparent 51%),
+    linear-gradient(0deg, transparent 49%, rgb(255 255 255 / 0.05) 50%, transparent 51%),
+    var(--bg0);
+}
+.title-sample__text {
+  max-width: 100%;
+  line-height: 1.1;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 /* Loops, only when motion is allowed. */

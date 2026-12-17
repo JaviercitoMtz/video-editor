@@ -19,6 +19,8 @@
   "include": [
     "src/renderer/src/**/*",
     "src/preload/index.d.ts",
+    "src/preload/multicam-sync.ts",
+    "src/preload/motion-tracking.ts",
     "src/shared/**/*"
   ]
 }

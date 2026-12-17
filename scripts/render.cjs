@@ -36,7 +36,15 @@ if (!isPackaged && !existsSync(path.join(root, 'out/renderer/subtitles.html'))) 
   server.once('error', error => fail(error.message))
   server.listen(pipe, () => {
     const entry = isPackaged ? [] : [root]
-    const child = spawn(isPackaged ? packaged : require('electron'), [...entry, '--render', ...process.argv.slice(2)], {
+    let executable
+    try {
+      executable = isPackaged ? packaged : require('./resolve-electron.cjs')()
+    } catch (error) {
+      server.close()
+      fail(error.message)
+      return
+    }
+    const child = spawn(executable, [...entry, '--render', ...process.argv.slice(2)], {
       env, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true
     })
     let stdout = ''

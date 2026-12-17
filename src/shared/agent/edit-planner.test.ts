@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ProjectDocument } from '../types/document'
+import { fileSubtitleStyle } from '../subtitles/files'
+import { planMakeHighlightCut } from './macros'
 import { planEditVariants, type MomentCandidate } from './edit-planner'
 
 function plannerDoc(duration = 120): ProjectDocument {
@@ -15,6 +17,37 @@ function plannerDoc(duration = 120): ProjectDocument {
     }]
   }
 }
+
+it('prevents a title over a gap from becoming the only survivor in a media project', () => {
+  const doc = plannerDoc(2)
+  const range = { start: 4, end: 7 }
+  doc.tracks.push({ id: 'titles', kind: 'text', clips: [
+    { ...range, id: 't', text: 'Intro', source: 'manual', style: fileSubtitleStyle(doc.canvas) }
+  ] })
+  const options = { mode: 'longform' as const, targetDuration: 2 }
+  expect(planMakeHighlightCut(doc, [range]).commands).toEqual([])
+  const variants = planEditVariants(doc, [{ range, score: 1 }], options).variants
+  expect(variants.every(v => !v.keptRanges.length && !v.commands.length)).toBe(true)
+  const titlesOnly = { ...doc, tracks: doc.tracks.slice(1) }
+  expect(planMakeHighlightCut(titlesOnly, [range]).commands).toHaveLength(1)
+  expect(planEditVariants(titlesOnly, [{ range, score: 1 }], options).variants[1].keptRanges.length).toBeGreaterThan(0)
+})
+
+it('plans only from the active nested sequence and preserves its canvas', () => {
+  const doc = plannerDoc(60)
+  doc.canvas = { width: 720, height: 720, fps: 30 }
+  doc.sequences = [{ id: 'nested', name: 'Toma' }]
+  doc.tracks.push({ kind: 'video', id: 'v2', clips: [
+    { id: 'intro', assetId: 'video-asset', inPoint: 0, outPoint: 8, start: 4, sequenceId: 'nested' }
+  ] })
+  const plan = (start: number) => planEditVariants(doc, [{ range: { start, end: start + 3 }, score: 1 }],
+    { mode: 'tiktok', targetDuration: 2 }, 'nested')
+  expect(plan(0).variants.every(v => !v.commands.length && !v.keptRanges.length)).toBe(true)
+  const scoped = plan(5)
+  expect(scoped).toMatchObject({ sequenceId: 'nested', sourceDuration: 12 })
+  expect(scoped.variants[1].metadata.canvas).toEqual({ width: 720, height: 720 })
+  expect(scoped.variants[1].keptRanges.length).toBeGreaterThan(0)
+})
 
 const moments: MomentCandidate[] = [
   { range: { start: 4, end: 14 }, score: 0.92, confidence: 0.9, label: 'inicio', category: 'setup', reasons: ['voz clara'] },
@@ -97,5 +130,20 @@ describe('edit variant planner', () => {
     expect(plan.variants.every((variant) => variant.commands.length === 0)).toBe(true)
     expect(plan.variants.every((variant) => variant.confidence >= 0 && Number.isFinite(variant.confidence))).toBe(true)
     expect(JSON.parse(JSON.stringify(plan))).toEqual(plan)
+  })
+
+  it('does not delete a populated timeline when no viable moment remains', () => {
+    const doc = plannerDoc(10)
+    doc.tracks[0].clips[0].start = 5
+    doc.tracks.push({ id: 'fx', kind: 'effect', clips: [{ id: 'blur', start: 0, end: 5, effect: { type: 'blur' } }] })
+    const missing = [null, { range: { end: 7 } }] as unknown as MomentCandidate[]
+    for (const candidates of [[], missing, [{ range: { start: 8, end: 8.03 }, score: 1 }],
+      [{ range: { start: 1, end: 4 }, score: 1 }], [{ range: { start: 30, end: 40 }, score: 1 }]]) {
+      const plan = planEditVariants(doc, candidates, { mode: 'tiktok' })
+      for (const v of plan.variants) {
+        expect(v).toMatchObject({ keptRanges: [], removeRanges: [], commands: [], estimatedDuration: 15, hookRange: null })
+        expect(v.warnings.length).toBeGreaterThan(0)
+      }
+    }
   })
 })

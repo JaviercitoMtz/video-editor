@@ -10,7 +10,7 @@ const media = ['inPoint', 'outPoint', 'volume', 'muted', 'speed', 'audio', 'volu
 const clipFields: Record<TrackKind, string[]> = {
   video: [...media, 'opacity', 'transform', 'adjust', 'stabilization', 'keyframes', 'effect', 'transitionIn', 'transitionOut', 'crop', 'color'],
   audio: [...media, 'fadeIn', 'fadeOut'],
-  text: ['end', 'text', 'style', 'animIn', 'animOut', 'animInDuration', 'animOutDuration', 'source', 'speaker', 'karaoke', 'words'],
+  text: ['end', 'text', 'style', 'animIn', 'animOut', 'animInDuration', 'animOutDuration', 'source', 'speaker', 'karaoke', 'words', 'motionPath'],
   effect: ['end', 'effect']
 }
 
@@ -26,7 +26,7 @@ const mergedFields: Record<string, string[]> = {
   'audio.equalizer': ['low', 'mid', 'high'],
   'audio.compressor': ['enabled', 'thresholdDb', 'ratio', 'attackMs', 'releaseMs', 'makeupDb'],
   effect: ['type', 'region', 'intensity', 'freq', 'intensityKeyframes'],
-  'effect.region': ['mode', 'x', 'y', 'width', 'height']
+  'effect.region': ['mode', 'shape', 'x', 'y', 'width', 'height', 'keyframes']
 }
 
 const ranges: Record<string, [number, number]> = {
@@ -45,6 +45,7 @@ const ranges: Record<string, [number, number]> = {
 }
 
 function mergeField(path: string, current: unknown, patch: unknown): unknown {
+  if (patch === null && (path === 'motionPath' || path === 'effect.region.keyframes')) return undefined
   const fields = mergedFields[path]
   if (fields) {
     if (patch === null) return undefined

@@ -6,6 +6,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'http'
 import { extname, isAbsolute, join } from 'path'
 import { createHash } from 'crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { allowDocumentPaths, isProjectDocument, readProjectFile, writeProjectFile } from '../ipc'
 import { probe, detectSilences, ensureWhooshSfx } from '../services/media'
@@ -19,10 +20,19 @@ import {
   clipTimelineEnd,
   collapsedSeams,
   projectDuration,
+  projectSequenceView,
+  rangesKeepMaterial,
   removeTimeRanges,
   type TimeRange
 } from '@shared/document/ops'
 import type { ProjectDocument, VideoClip, AudioClip, DocumentTarget } from '@shared/types/document'
+import { sameDocumentTarget } from '@shared/document/document-target'
+import { COMMAND_CATALOG, MAX_COMMANDS } from '@shared/agent/commands'
+import { serializeSubtitles, subtitleClips, SubtitleFileError } from '@shared/subtitles/files'
+import { cutTranscriptRange, transcriptUnits } from '@shared/subtitles/transcript-editing'
+import { agentTranscriptRange, blockedTranscriptCut } from '@shared/agent/transcript'
+import { whisperModel } from '@shared/subtitles/whisper-models'
+import { syncMulticamJob, trackMotionJob } from './edit-analysis'
 import { isRecord, projectDocumentIssue } from '@shared/document/validation'
 import { InputError, invalidField } from '@shared/document/validation-issue'
 import { AgentJobManager, type AgentJobContext } from './jobs'
@@ -73,8 +83,8 @@ interface Checkpoint {
 
 interface IdempotentResult {
   requestHash: string
-  result: unknown
-  createdAt: number
+  target: EditorState['target']
+  result: object
 }
 
 const checkpoints = new Map<string, Checkpoint>()
@@ -155,27 +165,87 @@ function documentDiff(before: ProjectDocument, after: ProjectDocument): Record<s
   }
 }
 
+// These plans synthesize replaceDoc internally. Check track locks here before
+// a replacement can bypass the store's normal per-clip guards.
+function assertPlanRespectsLocks(before: ProjectDocument, after: ProjectDocument, ui = false): void {
+  for (const track of before.tracks) {
+    if (!track.locked) continue
+    const next = after.tracks.find(t => t.id === track.id)
+    if (isDeepStrictEqual(track, next)) continue
+    const issue = invalidField('plan.trackId', 'an unlocked track for changes to a generated edit', track.id)
+    throw new AgentApiError(409, 'locked_track', ui
+      ? 'La propuesta modificaría una pista bloqueada. El montaje sigue intacto.'
+      : issue.message, { ...issue.issue, trackId: track.id })
+  }
+}
+
+function emptyEditPlan(field: string, ui = false): AgentApiError {
+  const issue = invalidField(field, 'a selection that keeps at least one usable clip', [])
+  return new AgentApiError(400, 'empty_edit_plan', ui
+    ? 'La propuesta no conserva material. Genera otra propuesta antes de editar.'
+    : issue.message, issue.issue)
+}
+
+function checkSequence(path: string, expected: unknown, current: string | null, ui = false): void {
+  if (expected === undefined || expected === current) return
+  const field = path + '.expectedSequenceId'
+  if (expected !== null && typeof expected !== 'string') {
+    throw invalidField(field, 'a sequence ID string or null for the main timeline', expected)
+  }
+  const issue = invalidField(field, 'the active sequence ID from GET /doc', expected)
+  throw new AgentApiError(409, 'revision_conflict', ui
+    ? 'Cambió la secuencia. Vuelve a la secuencia original o prepara otra propuesta.'
+    : issue.message, { expectedSequenceId: expected, currentSequenceId: current, ...issue.issue })
+}
+
+function globalCanvasError(ui = false): AgentApiError {
+  return new AgentApiError(409, 'sequence_scope', ui
+    ? 'El formato de imagen afecta a todo el proyecto. Cámbialo desde la línea de tiempo principal.'
+    : 'Reframing changes the project canvas. Return to the main timeline or apply the variant with reframe: false.')
+}
+
 function planMacro(
   name: string,
-  doc: ProjectDocument,
+  project: ProjectDocument,
   input: Record<string, unknown>,
-  options: Record<string, unknown>
+  options: Record<string, unknown>,
+  sequenceId: string | null
 ) {
+  const doc = projectSequenceView(project, sequenceId)
+  function intervals(key: string, textRequired = false): TimeRange[] {
+    const entries = input[key] ?? []
+    const field = 'macros.input.' + key
+    if (!Array.isArray(entries)) throw invalidField(field, 'an array of intervals', entries)
+    entries.forEach((entry, i) => {
+      if (!isRecord(entry) || !Number.isFinite(entry.start) || !Number.isFinite(entry.end)) {
+        throw invalidField(`${field}[${i}]`, 'an interval with finite start and end times', entry)
+      }
+      if (textRequired && typeof entry.text !== 'string') throw invalidField(`${field}[${i}].text`, 'a string', entry.text)
+    })
+    return entries
+  }
   switch (name) {
     case 'removeDeadAir':
-      return planRemoveDeadAir(doc, (input.silences ?? []) as TimeRange[], options)
+      return planRemoveDeadAir(doc, intervals('silences'), options)
     case 'removeFillerWords':
-      return planRemoveFillerWords(doc, (input.words ?? []) as Parameters<typeof planRemoveFillerWords>[1], options)
+      return planRemoveFillerWords(doc, intervals('words', true) as Parameters<typeof planRemoveFillerWords>[1], options)
     case 'makeHighlightCut':
-      return planMakeHighlightCut(doc, (input.highlights ?? []) as Parameters<typeof planMakeHighlightCut>[1], options)
-    case 'createHook':
-      return planCreateHook(doc, (input.range ?? input.hook) as TimeRange, options)
+      return planMakeHighlightCut(doc, intervals('highlights'), options)
+    case 'createHook': {
+      const range = input.range ?? input.hook
+      if (!isRecord(range) || typeof range.start !== 'number' || !Number.isFinite(range.start) ||
+          typeof range.end !== 'number' || !Number.isFinite(range.end) || range.end <= range.start) {
+        throw invalidField('macros.input.range', 'an interval with finite start and end times and end > start', range)
+      }
+      return planCreateHook(project, { start: range.start, end: range.end }, options, sequenceId)
+    }
     case 'duckMusicUnderSpeech':
-      return planDuckMusicUnderSpeech(doc, (input.speechRanges ?? []) as TimeRange[], options)
+      return planDuckMusicUnderSpeech(doc, intervals('speechRanges'), options)
     case 'reframeVertical':
+      if (sequenceId) throw globalCanvasError()
       return planReframeVertical(doc, options)
     case 'captionSpeech':
-      return planCaptionSpeech(doc, (input.segments ?? []) as Parameters<typeof planCaptionSpeech>[1], options)
+      return planCaptionSpeech(doc, intervals('segments', true) as Parameters<typeof planCaptionSpeech>[1], options)
     default:
       throw invalidField('macros.name', 'one of removeDeadAir, removeFillerWords, makeHighlightCut, createHook, duckMusicUnderSpeech, reframeVertical, captionSpeech', name)
   }
@@ -194,11 +264,24 @@ function materializeEditVariant(
   doc: ProjectDocument,
   plan: EditPlan,
   variantId: EditVariantId,
-  options: { includeHook?: boolean; reframe?: boolean }
+  options: { includeHook?: boolean; reframe?: boolean },
+  ui = false
 ): { doc: ProjectDocument; decisions: Record<string, unknown> } {
   const variant = plan.variants.find((item) => item.id === variantId)
   if (!variant) throw new Error(`Unknown edit variant: ${variantId}`)
-  let next = variant.removeRanges.length ? removeTimeRanges(doc, variant.removeRanges) : structuredClone(doc)
+  // Older persisted artifacts could contain full-length deletions when
+  // nothing matched. Do not apply their complementary cuts or reframe.
+  const scope = plan.sequenceId ?? undefined
+  if (!Array.isArray(variant.keptRanges) || !rangesKeepMaterial(doc, variant.keptRanges, scope)) {
+    throw emptyEditPlan('variant.keptRanges', ui)
+  }
+  let next = variant.removeRanges.length ? removeTimeRanges(doc, variant.removeRanges, scope) : structuredClone(doc)
+  const beforeView = projectSequenceView(doc, scope)
+  const afterView = projectSequenceView(next, scope)
+  const media = (project: ProjectDocument) => project.tracks.some(t => (t.kind === 'video' || t.kind === 'audio') && t.clips.length)
+  if (media(beforeView) ? !media(afterView) : !afterView.tracks.some(t => t.kind === 'text' && t.clips.length)) {
+    throw emptyEditPlan('variant.keptRanges', ui)
+  }
   let hook: TimeRange | null = null
   if (options.includeHook === true && variant.hookRange) {
     hook = {
@@ -206,17 +289,19 @@ function materializeEditVariant(
       end: remapTimeAfterCuts(variant.hookRange.end, variant.removeRanges)
     }
     if (hook.end > hook.start + 1e-6) {
-      const hookPlan = planCreateHook(next, hook)
+      const hookPlan = planCreateHook(next, hook, {}, plan.sequenceId)
       const replacement = hookPlan.commands.find((command) => command.op === 'replaceDoc')
       if (replacement?.op === 'replaceDoc') next = replacement.doc
     }
   }
   const shouldReframe = options.reframe !== false && plan.aspectRatio === '9:16'
   if (shouldReframe) {
+    if (scope) throw globalCanvasError(ui)
     const reframe = planReframeVertical(next, { width: 1080, height: 1920 })
     const replacement = reframe.commands.find((command) => command.op === 'replaceDoc')
     if (replacement?.op === 'replaceDoc') next = replacement.doc
   }
+  assertPlanRespectsLocks(doc, next, ui)
   return {
     doc: next,
     decisions: {
@@ -280,8 +365,15 @@ function mappedAnalysisSignals(
   return { audioBuckets, scenes }
 }
 
-function stateWithRevision({ target: _target, ...state }: EditorState) {
-  return { ...state, revision: revisionOf(state.doc) }
+function sequenceInfo(doc: ProjectDocument, activeSequenceId: string | null, duration: number) {
+  return {
+    activeSequenceId,
+    sequenceDuration: activeSequenceId ? projectDuration(projectSequenceView(doc, activeSequenceId)) : duration
+  }
+}
+
+function stateWithRevision({ target, ...state }: EditorState) {
+  return { ...state, revision: revisionOf(state.doc), ...sequenceInfo(state.doc, target.sequenceId, state.duration) }
 }
 
 function emitEvent(event: string, data: unknown): void {
@@ -365,10 +457,21 @@ interface EditorState {
   dirty: boolean
   commandResults?: unknown[]
   recoveryId?: string
-  target: DocumentTarget
+  target: DocumentTarget & { rendererSession: string }
 }
 
 const getState = (): Promise<EditorState> => callRenderer<EditorState>('getDoc')
+
+async function jobSnapshot(type: string, payload: Record<string, unknown>, ui: boolean): Promise<EditorState | undefined> {
+  if (!['trackMotion', 'syncMulticam', 'transcribe', 'removeSilences', 'autoSubtitles', 'renderPreview'].includes(type)) return
+  const state = await getState()
+  checkSequence(type, payload.expectedSequenceId, state.target.sequenceId, ui)
+  if (payload.expectedRevision !== undefined) {
+    const current = revisionOf(state.doc)
+    if (payload.expectedRevision !== current) throw revisionConflict(type, payload.expectedRevision, current, ui)
+  }
+  return state
+}
 
 async function exportForAgent(...args: Parameters<typeof runExport>): Promise<void> {
   try {
@@ -380,7 +483,7 @@ async function exportForAgent(...args: Parameters<typeof runExport>): Promise<vo
 }
 const apply = (
   commands: unknown[],
-  options: { expectedTarget?: DocumentTarget; force?: boolean; origin?: unknown } = {}
+  options: { expectedTarget?: DocumentTarget; force?: boolean; origin?: unknown; keepSequence?: boolean } = {}
 ): Promise<EditorState> => callRenderer<EditorState>('apply', { commands, ...options })
 
 // ---- silence removal --------------------------------------------------------
@@ -528,11 +631,19 @@ async function runAgentJob(
     context.report(fraction, message)
   }
   switch (type) {
+    case 'syncMulticam':
+    case 'trackMotion': {
+      const { doc, target } = dispatched ?? await getState()
+      const run = type === 'trackMotion' ? trackMotionJob : syncMulticamJob
+      const result = await run(doc, target.sequenceId, payload, context)
+      return { ...result, revision: revisionOf(doc), activeSequenceId: target.sequenceId }
+    }
     case 'transcribe': {
       context.report(0.1, 'Extracting audio and loading speech model')
-      const result = await callRenderer('transcribe', payload, 600_000, context.signal, reportModelProgress)
+      const { doc, target } = dispatched ?? await getState()
+      const result = await callRenderer<object>('transcribe', { ...payload, expectedTarget: target }, 600_000, context.signal, reportModelProgress)
       context.report(1, 'Transcription complete')
-      return result
+      return { ...result, revision: revisionOf(doc), activeSequenceId: target.sequenceId }
     }
     case 'autoSubtitles': {
       context.report(0.1, 'Transcribing and creating captions')
@@ -623,22 +734,26 @@ async function runAgentJob(
     }
     case 'renderPreview': {
       const outPath = payload.path
-      const from = typeof payload.from === 'number' ? payload.from : 0
+      const from = payload.from === undefined ? 0 : payload.from
       const to = payload.to
       if (typeof outPath !== 'string' || !isAbsolute(outPath) || extname(outPath).toLowerCase() !== '.mp4') {
         throw invalidField('renderPreview.path', 'an absolute .mp4 file path', outPath)
       }
-      if (!Number.isFinite(from) || from < 0) throw invalidField('renderPreview.from', 'a finite number >= 0 seconds', from)
+      if (typeof from !== 'number' || !Number.isFinite(from) || from < 0) throw invalidField('renderPreview.from', 'a finite number >= 0 seconds', from)
       if (typeof to !== 'number' || !Number.isFinite(to) || to <= from || to - from > 300) {
         throw invalidField('renderPreview.to', `a finite time > ${from} and no more than 300 seconds later`, to)
       }
-      const state = await getState()
-      const duration = projectDuration(state.doc)
+      const state = dispatched ?? await getState()
+      const sequence = state.target.sequenceId
+      const transcriptCut = payload.transcriptCut === undefined ? undefined
+        : agentTranscriptRange(state.doc, sequence, payload.transcriptCut, 'renderPreview.transcriptCut')
+      const proposal = transcriptCut && cutTranscriptRange(state.doc, sequence, transcriptCut)
+      if (proposal?.reason && transcriptCut) throw blockedTranscriptCut('renderPreview.transcriptCut', transcriptCut, proposal.reason)
+      const previewDoc = projectSequenceView(proposal?.doc ?? state.doc, sequence)
+      const duration = projectDuration(previewDoc)
       if (to > duration + 1e-6) throw invalidField('renderPreview.to', `at most the timeline duration (${duration} seconds)`, to)
-      const remove: TimeRange[] = []
-      if (from > 0) remove.push({ start: 0, end: from })
-      if (to < duration) remove.push({ start: to, end: duration })
-      const previewDoc = remove.length > 0 ? removeTimeRanges(state.doc, remove) : state.doc
+      // Trim the composited output. Ripple-deleting the source would restart
+      // effects and change the meaning of locked layers or moving captions.
       await exportForAgent(
         previewDoc,
         outPath,
@@ -647,7 +762,8 @@ async function runAgentJob(
           update ? `Preview · ${update.detail}` : `Rendering preview ${Math.round(fraction * 100)}%`
         ),
         context.signal,
-        { crf: 28, scalePercent: 50, masterLimiter: true, ...(payload.settings as ExportSettings | undefined) }
+        { crf: 28, scalePercent: 50, masterLimiter: true, ...(payload.settings as ExportSettings | undefined) },
+        { start: from, end: to }
       )
       allowPath(outPath)
       const verification = payload.verify === false
@@ -656,17 +772,20 @@ async function runAgentJob(
             signal: context.signal,
             onProgress: (fraction, message) => context.report(0.9 + fraction * 0.1, message)
           })
-      return { ok: true, path: outPath, range: { from, to }, verification }
+      return { ok: true, path: outPath, range: { from, to }, verification, transcriptCut,
+        revision: revisionOf(state.doc), activeSequenceId: state.target.sequenceId }
     }
     case 'contentWorkflow': {
       const state = await getState()
       const revision = revisionOf(state.doc)
-      const asset = primaryVideoAsset(state.doc, payload.assetId, ui)
+      const view = projectSequenceView(state.doc, state.target.sequenceId)
+      const duration = projectDuration(view)
+      const asset = primaryVideoAsset(view, payload.assetId, ui)
       const mode = payload.mode === 'longform' ? 'longform' : 'tiktok'
       const aspectRatio = payload.aspectRatio === '16:9' ? '16:9' : '9:16'
-      const fallbackTarget = mode === 'tiktok' ? 45 : Math.min(300, Math.max(60, projectDuration(state.doc) * 0.35))
+      const fallbackTarget = mode === 'tiktok' ? 45 : Math.min(300, Math.max(60, duration * 0.35))
       const targetDuration = typeof payload.targetDuration === 'number' && Number.isFinite(payload.targetDuration)
-        ? Math.max(5, Math.min(projectDuration(state.doc), payload.targetDuration))
+        ? Math.max(5, Math.min(duration, payload.targetDuration))
         : fallbackTarget
 
       context.report(0.04, 'Analizando escenas y energía del audio')
@@ -680,7 +799,7 @@ async function runAgentJob(
         signal: context.signal,
         onProgress: (progress) => context.report(0.04 + progress.fraction * 0.43, `Análisis del medio · ${ANALYSIS_STAGE_NAMES[progress.stage] ?? progress.stage}`)
       })
-      const signals = mappedAnalysisSignals(state.doc, asset.id, analysis)
+      const signals = mappedAnalysisSignals(view, asset.id, analysis)
       const speechRanges = detectSpeechRanges(signals.audioBuckets, {
         minSpeechDuration: 0.16,
         minSilenceDuration: 0.28,
@@ -716,7 +835,7 @@ async function runAgentJob(
       context.report(0.74, 'Ordenando momentos y preparando las variantes')
       const visualEvents = Array.isArray(payload.visualEvents) ? payload.visualEvents as VisualEvent[] : []
       const moments = scoreContentMoments({
-        duration: projectDuration(state.doc),
+        duration,
         scenes: signals.scenes,
         audioBuckets: signals.audioBuckets,
         speechRanges,
@@ -724,7 +843,7 @@ async function runAgentJob(
         visualEvents
       })
       const highlights = selectHighlightWindows(moments, {
-        targetDuration: Math.min(projectDuration(state.doc), Math.max(targetDuration * 1.8, targetDuration + 20)),
+        targetDuration: Math.min(duration, Math.max(targetDuration * 1.8, targetDuration + 20)),
         maxWindows: mode === 'tiktok' ? 18 : 40,
         minWindowDuration: mode === 'tiktok' ? 1.2 : 2.5,
         maxWindowDuration: mode === 'tiktok' ? 9 : 18,
@@ -755,7 +874,7 @@ async function runAgentJob(
         hookMaxDuration: mode === 'tiktok' ? 3.5 : 8,
         minSegmentDuration: mode === 'tiktok' ? 0.75 : 1.5,
         maxSegmentDuration: mode === 'tiktok' ? 8 : 20
-      })
+      }, state.target.sequenceId)
       const analysisArtifact = await artifacts().put('content-workflow', {
         asset: { id: asset.id, path: asset.path, name: asset.name, duration: asset.duration },
         analysis,
@@ -799,6 +918,7 @@ function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let data = ''
     let failed = false
+    req.setEncoding('utf8')
     req.on('data', (c) => {
       if (failed) return
       data += c
@@ -843,6 +963,13 @@ async function route(
   ui = false
 ): Promise<unknown> {
   const path = url.pathname
+  // A malformed preview request must never fall through to a live edit.
+  if (method === 'POST' && body.dryRun !== undefined) {
+    if (typeof body.dryRun !== 'boolean') throw invalidField(path + '.dryRun', 'a boolean', body.dryRun)
+    if (body.dryRun && !['/command', '/command/preview', '/macros/apply', '/edit/apply-variant'].includes(path)) {
+      throw invalidField(path + '.dryRun', 'absent because this endpoint cannot simulate edits', body.dryRun)
+    }
+  }
   if (method === 'GET' && path === '/ping') {
     return { ok: true, app: 'video-editor', version: 2 }
   }
@@ -853,12 +980,14 @@ async function route(
         transactionalBatch: true,
         dryRun: true,
         expectedRevision: true,
+        expectedSequenceId: true,
         idempotency: true,
         structuredMoveResult: true,
         addColor: true,
         freezeFrame: true,
         clipCrop: true,
-        vignette: true
+        vignette: true,
+        ...COMMAND_CATALOG
       },
       reelImport: { endpoint: '/import-reel', regeneration: true, expectedRevision: true },
       reelEditingExamples: {
@@ -896,12 +1025,14 @@ async function route(
         asynchronous: true,
         cancellation: true,
         serverSentEvents: true,
-        types: ['analyze', 'transcribe', 'autoSubtitles', 'detectSilences', 'removeSilences', 'export', 'renderPreview', 'verifyRender', 'contentWorkflow']
+        types: ['analyze', 'transcribe', 'autoSubtitles', 'detectSilences', 'removeSilences', 'export', 'renderPreview', 'verifyRender', 'contentWorkflow', 'trackMotion', 'syncMulticam']
       },
       artifacts: { persistent: true, list: true, retrieve: true, delete: true },
       models: {
         whisper: {
-          default: 'onnx-community/whisper-tiny-ONNX',
+          default: whisperModel().id,
+          legacyFallback: whisperModel().fallback,
+          timestamps: ['word', 'segment'],
           cpuDtype: 'int8',
           fallback: 'fp32-with-conservative-graph-optimization',
           status: 'available-on-demand'
@@ -913,14 +1044,44 @@ async function route(
     }
   }
   if (method === 'GET' && path === '/doc') return stateWithRevision(await getState())
+  if (method === 'GET' && path === '/transcript') {
+    const { doc, target } = await getState()
+    const units = transcriptUnits(doc, target.sequenceId)
+    return { units, count: units.length, revision: revisionOf(doc), activeSequenceId: target.sequenceId }
+  }
+  if (method === 'GET' && path === '/subtitles') {
+    const format = url.searchParams.get('format') ?? 'srt'
+    const trackId = url.searchParams.get('trackId') ?? undefined
+    const includeTitles = url.searchParams.get('includeTitles') ?? 'false'
+    if (format !== 'srt' && format !== 'vtt') throw invalidField('subtitles.format', 'srt or vtt', format)
+    if (includeTitles !== 'true' && includeTitles !== 'false') throw invalidField('subtitles.includeTitles', 'true or false', includeTitles)
+    const { doc, target } = await getState()
+    if (trackId !== undefined && !doc.tracks.some(t => t.id === trackId && t.kind === 'text' && !t.hidden)) {
+      throw invalidField('subtitles.trackId', 'a visible text track ID', trackId)
+    }
+    const clips = subtitleClips(doc, target.sequenceId, includeTitles === 'true', trackId)
+    try {
+      return {
+        format, count: clips.length, content: serializeSubtitles(clips, format),
+        revision: revisionOf(doc), activeSequenceId: target.sequenceId
+      }
+    } catch (err) {
+      if (err instanceof SubtitleFileError) throw invalidField('subtitles.timing', 'times representable in milliseconds', undefined)
+      throw err
+    }
+  }
   if (method === 'POST' && (path === '/command' || path === '/command/preview')) {
     const commands = Array.isArray(body.commands)
       ? body.commands
       : typeof body.op === 'string'
         ? [body]
         : []
-    if (commands.length === 0 || commands.length > 1_000) {
-      throw invalidField('command.commands', 'an array of 1 to 1000 commands or a single command object with op', body.commands ?? commands)
+    if (commands.length === 0 || commands.length > MAX_COMMANDS) {
+      throw invalidField('command.commands', `an array of 1 to ${MAX_COMMANDS} commands or a single command object with op`, body.commands ?? commands)
+    }
+    const { expectedRevision, expectedSequenceId } = body
+    if (expectedSequenceId !== undefined && expectedSequenceId !== null && typeof expectedSequenceId !== 'string') {
+      throw invalidField(`${path}.expectedSequenceId`, 'a sequence ID string or null for the main timeline', expectedSequenceId)
     }
     const dryRun = path === '/command/preview' || body.dryRun === true
     const invalidCommand = commands.findIndex((command) =>
@@ -930,8 +1091,15 @@ async function route(
       if (!isRecord(command)) throw invalidField(`commands[${invalidCommand}]`, 'a command object', command)
       throw invalidField(`commands[${invalidCommand}].op`, 'a command name string', command.op)
     }
-    // Auto-allow media referenced by incoming docs/assets so the preview can
-    // stream them without a separate /import round per file.
+    if (Array.isArray(body.commands)) {
+      const controls = COMMAND_CATALOG.batch.fields.filter(name => name !== 'commands')
+      for (const [index, item] of commands.entries()) {
+        const nested = controls.find(name => Object.hasOwn(item, name))
+        if (nested) throw invalidField(`commands[${index}].${nested}`, 'a request-level field outside commands', item[nested])
+      }
+    }
+    // Defer media permissions until after replay and destination checks.
+    const mediaPaths = new Set<string>()
     for (const c of commands as Array<Record<string, unknown>>) {
       if (c.op === 'markSaved') throw invalidField('command.op', 'a public command name (use POST /save-project to mark a project saved)', c.op)
       if (c?.op === 'setDoc' || c?.op === 'replaceDoc') {
@@ -941,15 +1109,15 @@ async function route(
         const assets = (c.doc as ProjectDocument).assets
         if (Array.isArray(assets)) {
           for (const a of assets) {
-            if (!dryRun && typeof a?.path === 'string') allowPath(a.path)
-            if (!dryRun && typeof a?.proxyPath === 'string') allowPath(a.proxyPath)
+            if (!dryRun && typeof a?.path === 'string') mediaPaths.add(a.path)
+            if (!dryRun && typeof a?.proxyPath === 'string') mediaPaths.add(a.proxyPath)
           }
           const tracks = (c.doc as ProjectDocument | undefined)?.tracks
           if (Array.isArray(tracks)) {
             for (const track of tracks) {
               if (track.kind !== 'video') continue
               for (const clip of track.clips) {
-                if (!dryRun && typeof clip.adjust?.lutPath === 'string') allowPath(clip.adjust.lutPath)
+                if (!dryRun && typeof clip.adjust?.lutPath === 'string') mediaPaths.add(clip.adjust.lutPath)
               }
             }
           }
@@ -971,33 +1139,41 @@ async function route(
         if (asset.proxyPath !== undefined && (typeof asset.proxyPath !== 'string' || !isAbsolute(asset.proxyPath))) {
           throw invalidField('addAsset.asset.proxyPath', 'an absolute media file path', asset.proxyPath)
         }
-        if (!dryRun) allowPath(asset.path)
-        if (!dryRun && typeof asset.proxyPath === 'string') allowPath(asset.proxyPath)
+        if (!dryRun) mediaPaths.add(asset.path)
+        if (!dryRun && typeof asset.proxyPath === 'string') mediaPaths.add(asset.proxyPath)
       }
     }
     return enqueueCommand(async () => {
       const idempotencyKey = body.idempotencyKey
       const force = body.force === true
       const origin = body.origin
-      const requestHash = createHash('sha256').update(JSON.stringify({ commands, dryRun, force, origin })).digest('hex')
+      const { min, max } = COMMAND_CATALOG.batch.idempotencyKeyLength
+      if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || idempotencyKey.length < min || idempotencyKey.length > max)) {
+        throw invalidField('command.idempotencyKey', `a string of ${min} to ${max} characters`, idempotencyKey)
+      }
+      const before = await getState()
+      const requestHash = idempotencyKey === undefined ? undefined : createHash('sha256').update(JSON.stringify({
+        commands, dryRun, force, origin, expectedRevision, expectedSequenceId
+      })).digest('hex')
       if (idempotencyKey !== undefined) {
-        if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 1 || idempotencyKey.length > 200) {
-          throw invalidField('command.idempotencyKey', 'a string of 1 to 200 characters', idempotencyKey)
-        }
         const cached = idempotentResults.get(idempotencyKey)
         if (cached) {
-          if (cached.requestHash !== requestHash) {
+          // The original preconditions may now be stale because the edit itself succeeded.
+          // Replay only against the saved destination, never across a reopen or a renderer reload.
+          if (cached.requestHash !== requestHash || cached.target.rendererSession !== before.target.rendererSession ||
+            !sameDocumentTarget(cached.target, before.target)) {
             const issue = invalidField('command.idempotencyKey', 'unused or previously used with the same request', idempotencyKey)
             throw new AgentApiError(409, 'idempotency_conflict', issue.message, issue.issue)
           }
-          return { ...(cached.result as object), idempotentReplay: true }
+          return { ...cached.result, idempotentReplay: true }
         }
       }
-      const before = await getState()
       const beforeRevision = revisionOf(before.doc)
-      if (body.expectedRevision !== undefined && body.expectedRevision !== beforeRevision) {
-        throw revisionConflict(path, body.expectedRevision, beforeRevision)
+      if (expectedRevision !== undefined && expectedRevision !== beforeRevision) {
+        throw revisionConflict(path, expectedRevision, beforeRevision)
       }
+      checkSequence(path, expectedSequenceId, before.target.sequenceId)
+      for (const mediaPath of mediaPaths) allowPath(mediaPath)
       const options = { expectedTarget: before.target, force, origin }
       const after = dryRun
         ? await callRenderer<EditorState>('preview', { commands, ...options })
@@ -1006,6 +1182,7 @@ async function route(
         ok: true,
         dryRun,
         revision: dryRun ? beforeRevision : revisionOf(after.doc),
+        ...sequenceInfo(after.doc, after.target.sequenceId, after.duration),
         doc: after.doc,
         playhead: after.playhead,
         selectedClipId: after.selectedClipId,
@@ -1014,8 +1191,8 @@ async function route(
         recoveryId: after.recoveryId,
         diff: documentDiff(before.doc, after.doc)
       }
-      if (typeof idempotencyKey === 'string') {
-        idempotentResults.set(idempotencyKey, { requestHash, result, createdAt: Date.now() })
+      if (idempotencyKey !== undefined && requestHash !== undefined) {
+        idempotentResults.set(idempotencyKey, { requestHash, result, target: dryRun ? before.target : after.target })
         while (idempotentResults.size > 200) {
           idempotentResults.delete(idempotentResults.keys().next().value!)
         }
@@ -1092,12 +1269,13 @@ async function route(
     const payload = typeof body.payload === 'object' && body.payload !== null && !Array.isArray(body.payload)
       ? body.payload as Record<string, unknown>
       : {}
-    const dispatched = type === 'removeSilences' || type === 'autoSubtitles' ? await getState() : undefined
+    const dispatched = await jobSnapshot(type, payload, ui)
     const job = jobs.create(type, context => runAgentJob(type, payload, context, dispatched, ui))
     return { job }
   }
   if (method === 'POST' && path === '/preview-render') {
-    const job = jobs.create('renderPreview', (context) => runAgentJob('renderPreview', body, context))
+    const dispatched = await jobSnapshot('renderPreview', body, ui)
+    const job = jobs.create('renderPreview', (context) => runAgentJob('renderPreview', body, context, dispatched, ui))
     return { job }
   }
   if (method === 'POST' && path === '/analyze') {
@@ -1130,8 +1308,9 @@ async function route(
     const options = typeof body.options === 'object' && body.options !== null && !Array.isArray(body.options)
       ? body.options as Record<string, unknown>
       : {}
-    const plan = planMacro(body.name, state.doc, input, options)
-    return { revision: revisionOf(state.doc), plan }
+    checkSequence(path, body.expectedSequenceId, state.target.sequenceId)
+    const plan = planMacro(body.name, state.doc, input, options, state.target.sequenceId)
+    return { revision: revisionOf(state.doc), activeSequenceId: state.target.sequenceId, plan }
   }
   if (method === 'POST' && path === '/macros/apply') {
     if (typeof body.name !== 'string') throw invalidField(`${path}.name`, 'a supported macro name string', body.name)
@@ -1147,12 +1326,26 @@ async function route(
       const options = typeof body.options === 'object' && body.options !== null && !Array.isArray(body.options)
         ? body.options as Record<string, unknown>
         : {}
-      const plan = planMacro(body.name as string, before.doc, input, options)
+      checkSequence(path, body.expectedSequenceId, before.target.sequenceId, ui)
+      const plan = planMacro(body.name as string, before.doc, input, options, before.target.sequenceId)
+      if (plan.macro === 'makeHighlightCut') {
+        const kept = plan.metadata?.selected as TimeRange[]
+        if (!rangesKeepMaterial(before.doc, kept, before.target.sequenceId ?? undefined)) {
+          throw emptyEditPlan('macros.input.highlights')
+        }
+      }
+      for (const command of plan.commands) {
+        if (command.op === 'replaceDoc') assertPlanRespectsLocks(before.doc, command.doc, ui)
+      }
       const dryRun = body.dryRun === true
       if (plan.commands.length === 0) {
-        return { ok: true, dryRun, revision: currentRevision, plan, diff: documentDiff(before.doc, before.doc), doc: before.doc }
+        return {
+          ok: true, dryRun, revision: currentRevision, plan, diff: documentDiff(before.doc, before.doc),
+          doc: before.doc, duration: before.duration,
+          ...sequenceInfo(before.doc, before.target.sequenceId, before.duration)
+        }
       }
-      const applyOptions = { force: true, expectedTarget: before.target }
+      const applyOptions = { force: true, expectedTarget: before.target, keepSequence: true }
       const after = dryRun
         ? await callRenderer<EditorState>('preview', { commands: plan.commands, ...applyOptions })
         : await apply(plan.commands, applyOptions)
@@ -1161,6 +1354,7 @@ async function route(
         ok: verification.valid,
         dryRun,
         revision: dryRun ? currentRevision : revisionOf(after.doc),
+        ...sequenceInfo(after.doc, before.target.sequenceId, after.duration),
         plan,
         diff: documentDiff(before.doc, after.doc),
         verification,
@@ -1232,14 +1426,20 @@ async function route(
     const options = typeof body.options === 'object' && body.options !== null
       ? body.options as unknown as EditPlannerOptions
       : { mode: 'tiktok' as const }
-    const plan = planEditVariants(state.doc, candidates, options)
+    checkSequence(path, body.expectedSequenceId, state.target.sequenceId)
+    const plan = planEditVariants(state.doc, candidates, options, state.target.sequenceId)
     const meta = body.persist === false ? undefined : await artifacts().put('edit-plan', plan, {
       label: typeof body.label === 'string' ? body.label : `${plan.mode} edit variants`,
       revision: revisionOf(state.doc)
     })
-    return { revision: revisionOf(state.doc), plan, artifact: meta }
+    return { revision: revisionOf(state.doc), activeSequenceId: state.target.sequenceId, plan, artifact: meta }
   }
   if (method === 'POST' && path === '/edit/apply-variant') {
+    for (const field of ['includeHook', 'reframe']) {
+      if (body[field] !== undefined && typeof body[field] !== 'boolean') {
+        throw invalidField(path + '.' + field, 'a boolean', body[field])
+      }
+    }
     if (typeof body.artifactId !== 'string') {
       throw ui ? new Error('artifactId is required') : invalidField('/edit/apply-variant.artifactId', 'an edit plan artifact ID string', body.artifactId)
     }
@@ -1267,13 +1467,15 @@ async function route(
           ...issue.issue
         })
       }
+      checkSequence(path, body.expectedSequenceId, before.target.sequenceId, ui)
+      checkSequence(path, artifact.data.sequenceId ?? null, before.target.sequenceId, ui)
       const materialized = materializeEditVariant(before.doc, artifact.data, body.variantId as EditVariantId, {
         includeHook: body.includeHook !== false,
-        reframe: body.reframe !== false
-      })
+        reframe: body.reframe === undefined ? !before.target.sequenceId : body.reframe === true
+      }, ui)
       const dryRun = body.dryRun === true
       const commands = [{ op: 'replaceDoc', doc: materialized.doc }]
-      const options = { force: true, expectedTarget: before.target }
+      const options = { force: true, expectedTarget: before.target, keepSequence: true }
       const after = dryRun
         ? await callRenderer<EditorState>('preview', { commands, ...options })
         : await apply(commands, options)
@@ -1282,6 +1484,7 @@ async function route(
         ok: verification.valid,
         dryRun,
         revision: dryRun ? currentRevision : revisionOf(after.doc),
+        ...sequenceInfo(after.doc, before.target.sequenceId, after.duration),
         artifact: artifact.meta,
         decisions: materialized.decisions,
         diff: documentDiff(before.doc, after.doc),
@@ -1420,10 +1623,12 @@ async function route(
   // Whisper runs in the renderer (WASM) and the first call downloads the
   // model — allow up to 10 minutes before declaring the editor unresponsive.
   if (method === 'POST' && path === '/transcribe') {
-    return callRenderer('transcribe', body, 600_000)
+    const state = (await jobSnapshot('transcribe', body, ui))!
+    const result = await callRenderer<object>('transcribe', { ...body, expectedTarget: state.target }, 600_000)
+    return { ...result, revision: revisionOf(state.doc), activeSequenceId: state.target.sequenceId }
   }
   if (method === 'POST' && path === '/auto-subtitles') {
-    const state = await getState()
+    const state = (await jobSnapshot('autoSubtitles', body, ui))!
     return callRenderer('autoSubtitles', { ...body, expectedTarget: state.target }, 600_000)
   }
   if (method === 'POST' && path === '/detect-silences') {
@@ -1441,7 +1646,8 @@ async function route(
     return { clipId: clip.id, assetPath: asset.path, silences }
   }
   if (method === 'POST' && path === '/remove-silences') {
-    return removeSilences(body as Parameters<typeof removeSilences>[0])
+    const state = await jobSnapshot('removeSilences', body, ui)
+    return removeSilences(body as Parameters<typeof removeSilences>[0], state)
   }
   throw invalidField('request.route', 'a supported HTTP method and path (see GET /capabilities)', `${method} ${path}`)
 }

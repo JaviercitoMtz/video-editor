@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { compileExport } from './compile'
+import { SOURCE_AUDIO_CLOCK } from './audio-clock'
 import {
   createProject,
   addAsset,
@@ -52,7 +53,7 @@ describe('export compiler', () => {
     const fc = getFilterComplex(args)
     expect(args.filter((a) => a === '-i')).toHaveLength(1)
     expect(fc).toContain('[0:v]split=2[src0v0][src0v1]')
-    expect(fc).toContain('[0:a]asplit=2[src0a0][src0a1]')
+    expect(fc).toContain(`[0:a]${SOURCE_AUDIO_CLOCK},asplit=2[src0a0][src0a1]`)
     expect(fc).toContain('[src0v0]trim=start=0:end=2')
     expect(fc).toContain('[src0v1]trim=start=0:end=2')
     expect(fc).toContain('[src0a0]atrim=start=0:end=2')
@@ -69,7 +70,7 @@ describe('export compiler', () => {
     const base = doc.tracks.find((track) => track.kind === 'video')!
     doc = updateTrackState(doc, base.id, { muted: true })
     let fc = getFilterComplex(compileExport(doc, { outPath: 'out.mp4' }))
-    expect(fc).not.toContain('[0:a]atrim')
+    expect(fc).not.toContain('[0:a]')
 
     doc = addTrack(doc, 'video')
     const overlay = doc.tracks.filter((track) => track.kind === 'video')[1]
@@ -176,7 +177,7 @@ describe('export compiler', () => {
     }
     const fc = getFilterComplex(compileExport(doc, { outPath: 'o.mp4' }))
     expect(fc).toContain('anullsrc')
-    expect(fc).not.toContain('[0:a]atrim')
+    expect(fc).not.toContain('[0:a]')
   })
 
   it('applies fade in/out filters when a transition is set', () => {
@@ -466,9 +467,9 @@ describe('export compiler', () => {
     doc = addClipToTrack(doc, fx.id, { id: 'f2', start: 0, end: 0.5, effect: { type: 'flash' } })
     doc = addClipToTrack(doc, fx.id, { id: 'f3', start: 1, end: 2, effect: { type: 'glitch' } })
     const fc = getFilterComplex(compileExport(doc, { outPath: 'o.mp4' }))
-    expect(fc).toContain("gblur=sigma=6:enable='between(t,0.5,1.5)'")
-    expect(fc).toContain("eq=brightness='0.5*max(0,1-(t-0)/0.3)':enable='between(t,0,0.5)'")
-    expect(fc).toContain('rgbashift=rh=19:bh=-19') // 0.02 * 1920 * 0.5
+    expect(fc).toContain("gblur=sigma=6:enable='gte(round(t*30),15)*lt(round(t*30),45)'")
+    expect(fc).toContain("colorchannelmixer@fx0=enable='gte(round(t*30),0)*lt(round(t*30),15)'")
+    expect(fc).toContain('rgbashift=rh=-19:gh=19:bh=19') // 0.02 * 1920 * 0.5
   })
 
   it('applies a timeline motion effect as a guarded animated program wrapper', () => {
@@ -477,7 +478,7 @@ describe('export compiler', () => {
     const fx = doc.tracks.find((t) => t.kind === 'effect')!
     doc = addClipToTrack(doc, fx.id, { id: 'f1', start: 0.5, end: 1.5, effect: { type: 'shake' } })
     const fc = getFilterComplex(compileExport(doc, { outPath: 'o.mp4' }))
-    expect(fc).toContain('between(t,0.5,1.5)')
+    expect(fc).toContain('gte(round(t*30),15)*lt(round(t*30),45)')
     expect(fc).toContain('sin(')
     expect(fc).toContain('[fxb0][fxf0]overlay=') // program re-composited over black
   })
@@ -583,6 +584,15 @@ describe('export compiler', () => {
     })
     const fc = getFilterComplex(compileExport(doc, { outPath: 'o.mp4' }))
     expect(fc).toContain('fade=t=in:st=0:d=0.5')
+  })
+
+  it('uses unity gain when an imported audio clip omits its optional volume', () => {
+    let doc = addAsset(docWithVideo(), { id: 'mus', type: 'audio', path: 'C:/m.mp3', duration: 3 })
+    doc = addClipToTrack(doc, doc.tracks[1].id, { id: 'mus1', assetId: 'mus', start: 0, inPoint: 0, outPoint: 2 })
+    const fc = getFilterComplex(compileExport(doc, { outPath: 'o.mp4' }))
+    expect(fc).not.toMatch(/NaN|undefined/)
+    const explicit = updateClip(doc, 'mus1', { volume: 1 })
+    expect(fc).toEqual(getFilterComplex(compileExport(explicit, { outPath: 'o.mp4' })))
   })
 
   it('applies afade to audio-track clips with fades', () => {

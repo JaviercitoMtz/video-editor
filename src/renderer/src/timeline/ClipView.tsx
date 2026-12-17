@@ -1,5 +1,6 @@
 import { memo, useLayoutEffect, useRef } from 'react'
 import type { AnyClip, TrackKind } from '@shared/types/document'
+import { isCaption } from '@shared/subtitles/files'
 import { clipSpeed, clipTimelineDuration, clipTimelineEnd, findClip } from '@shared/document/ops'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { useReviewMode } from '@renderer/store/review-mode'
@@ -294,7 +295,7 @@ export const ClipView = memo(function ClipView({
   const kindName =
     fxType && 'effect' in clip && clip.effect?.region
       ? 'Censura'
-      : 'text' in clip && clip.source === 'transcription'
+      : 'text' in clip && isCaption(clip)
         ? 'Subtítulo'
         : KIND_NAMES[colorKey]
   // Focus follows the selection, so only a selection of several is worth saying.

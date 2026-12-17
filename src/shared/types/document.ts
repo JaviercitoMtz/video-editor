@@ -20,7 +20,8 @@ interface AssetMetadata {
   hasAudio?: boolean
   fileSize?: number
   modifiedAt?: number
-  transcript?: { start: number; end: number; text: string }[]
+  // Source-viewer timings are absolute source seconds, including word times.
+  transcript?: { start: number; end: number; text: string; words?: SubtitleWord[] }[]
   transcriptLanguage?: string
   transcriptThrough?: number
   sourceRanges?: { id: string; start: number; end: number; label: string; rating?: 'useful' | 'alternate' | 'discard' }[]
@@ -80,27 +81,46 @@ export type EffectType =
   | 'glitch'
   | 'blur'
   | 'flash'
+  | 'grayscale'
+  | 'sepia'
+  | 'invert'
   | 'vignette'
   | 'program-fade'
 
 export interface ClipEffect {
   type: EffectType
-  // A fixed rectangle in program coordinates, applied after other FX and
+  // A mask in program coordinates, applied after other FX and
   // before titles. Only timeline blur effects support a censorship region.
   region?: CensorshipRegion
-  intensity?: number // 0..1 (default 0.5)
+  intensity?: number // 0..1 (default 1 for grayscale, sepia and invert, 0.5 otherwise)
   freq?: number // Hz (spin: revolutions/s); default per-effect, 0 = not periodic
   // Clip-relative intensity automation. The renderer interpolates this curve;
   // export compiles it into ffmpeg expressions (or short pixel-effect slices).
   intensityKeyframes?: ScalarKeyframe[]
 }
 
-export interface CensorshipRegion {
-  mode: 'blur' | 'pixelate'
+export interface RegionBounds {
   x: number // normalized left edge, 0..1
   y: number // normalized top edge, 0..1
   width: number // normalized size, >0 and inside the canvas
   height: number
+}
+
+export interface RegionKeyframe extends RegionBounds {
+  t: number // seconds from clip start
+}
+
+export interface CensorshipRegion extends RegionBounds {
+  mode: 'blur' | 'pixelate'
+  shape?: 'rectangle' | 'ellipse'
+  keyframes?: RegionKeyframe[]
+}
+
+// Offset from the editable style anchor, in fractions of the program canvas.
+export interface TextMotionPoint {
+  t: number
+  dx: number
+  dy: number
 }
 
 export interface ScalarKeyframe {
@@ -278,7 +298,8 @@ export interface SubtitleWord {
   text: string
 }
 
-export type TextSource = 'manual' | 'transcription' | 'agent'
+// File and manually timed subtitles survive speech regeneration.
+export type TextSource = 'manual' | 'transcription' | 'subtitle' | 'agent'
 
 export type TextAnimIn = 'none' | 'fade' | 'pop' | 'slide-up' | 'typewriter' | 'reel-title'
 export type TextAnimOut = 'none' | 'fade' | 'pop' | 'slide-down'
@@ -297,6 +318,7 @@ export interface TextClip extends ClipRelations {
   speaker?: string
   karaoke?: boolean
   words?: SubtitleWord[]
+  motionPath?: TextMotionPoint[]
 }
 
 // An effect applied over a timeline range (CapCut-style): affects the whole

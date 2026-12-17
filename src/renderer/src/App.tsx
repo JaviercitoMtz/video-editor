@@ -1,5 +1,8 @@
 import { Component, useEffect, type ReactNode } from 'react'
 import { Layout } from './app/Layout'
+import { SubtitleFileDialogs } from './subtitles/SubtitleFiles'
+import { PasteAttributes } from './panels/PasteAttributes'
+import { MotionTracking } from './panels/MotionTracking'
 import { useGlobalShortcuts } from './app/useGlobalShortcuts'
 import { initAgentBridge } from './agent/bridge'
 import { useEditorStore } from './store/editor-store'
@@ -164,5 +167,12 @@ export default function App() {
   useGlobalShortcuts()
   useEffect(() => initAgentBridge(), [])
   useAutosave()
-  return <EditorErrorBoundary><Layout /></EditorErrorBoundary>
+  return (
+    <EditorErrorBoundary>
+      <Layout />
+      <SubtitleFileDialogs />
+      <PasteAttributes />
+      <MotionTracking />
+    </EditorErrorBoundary>
+  )
 }

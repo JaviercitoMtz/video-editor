@@ -2,12 +2,15 @@ import { useState } from 'react'
 import type { AnyClip, ClipOrigin } from '@shared/types/document'
 import { clipTimelineEnd } from '@shared/document/ops'
 import { useEditorStore } from '@renderer/store/editor-store'
+import { runAppAction } from '@renderer/app/editor-events'
 import { Button, Dialog, IconButton, Menu, Toolbar, type MenuEntry } from '@renderer/ui'
 import {
   IconAgente,
   IconAnidar,
   IconBorrar,
   IconBorrarCerrarHueco,
+  IconCopiar,
+  IconPegar,
   IconDividir,
   IconDuplicar,
   IconMas,
@@ -81,6 +84,7 @@ export function ClipActions({ clip }: { clip: AnyClip }) {
   const rippleRemove = useEditorStore((state) => state.rippleRemove)
   const removeSelection = useEditorStore((state) => state.removeSelection)
   const selectedClipIds = useEditorStore((state) => state.selectedClipIds)
+  const hasClipboard = useEditorStore(state => !!state.clipboard)
   const doc = useEditorStore((state) => state.doc)
   const groupSelected = useEditorStore((state) => state.groupSelected)
   const ungroupSelected = useEditorStore((state) => state.ungroupSelected)
@@ -108,6 +112,16 @@ export function ClipActions({ clip }: { clip: AnyClip }) {
     ).size === 2
 
   const items: MenuEntry[] = [
+    {
+      id: 'copy', label: 'Copiar el clip', icon: IconCopiar, shortcut: 'Ctrl+C',
+      onSelect: () => useEditorStore.getState().copy(clip.id)
+    },
+    {
+      id: 'attributes', label: 'Pegar atributos…', icon: IconPegar, shortcut: 'Ctrl+Alt+V',
+      disabled: !hasClipboard, hint: hasClipboard ? undefined : 'Copia el clip de origen primero',
+      onSelect: () => runAppAction('pegar-atributos')
+    },
+    { id: 'sep-copy', type: 'separator' },
     {
       id: 'ripple',
       label: 'Borrar y cerrar hueco',

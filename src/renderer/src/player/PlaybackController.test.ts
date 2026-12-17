@@ -4,6 +4,39 @@ import { PlaybackController } from './PlaybackController'
 
 afterEach(() => vi.unstubAllGlobals())
 
+it('draws native filters in timeline order, ignoring hidden and expired FX even on a black gap', () => {
+  const filters: string[] = []
+  const canvas = () => {
+    const ctx = {
+      filter: 'none', save() {}, restore() { this.filter = 'none' }, fillRect() {},
+      drawImage() { if (this.filter !== 'none') filters.push(this.filter) }
+    }
+    return { getContext: () => ctx, dataset: {} } as unknown as HTMLCanvasElement
+  }
+  vi.stubGlobal('document', { createElement: canvas })
+  const player = new PlaybackController({ onAdvance: vi.fn(), onEnded: vi.fn() })
+  player.attach(canvas())
+  const doc = createProject({ name: 'Color', width: 480, height: 270, fps: 30 })
+  doc.tracks = [
+    { id: 'fx', kind: 'effect', clips: [
+      { id: 'negative', start: 0.5, end: 1, effect: { type: 'invert', intensity: 1 } },
+      { id: 'sepia', start: 0, end: 1, effect: { type: 'sepia',
+        intensityKeyframes: [{ t: 0, value: 0 }, { t: 1, value: 1 }] } },
+      { id: 'flash', start: 0.5, end: 1.5, effect: { type: 'flash', intensity: 0.8 } }
+    ] },
+    { id: 'hidden', kind: 'effect', hidden: true, clips: [
+      { id: 'gray', start: 0, end: 2, effect: { type: 'grayscale', intensity: 1 } }
+    ] }
+  ]
+  player.setDoc(doc)
+  player.renderAt(0.5)
+  expect(filters).toEqual(['sepia(0.5)', 'invert(1)', 'brightness(1.8)'])
+  filters.length = 0
+  player.renderAt(1)
+  player.renderAt(1.5)
+  expect(filters).toEqual([])
+})
+
 function playbackAt(playhead: number, rate: number) {
   let nextFrame: FrameRequestCallback
   vi.stubGlobal('performance', { now: () => 100 })

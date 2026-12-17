@@ -10,6 +10,7 @@ import { basename, extname, join } from 'path'
 import { genId } from '@shared/document/ops'
 import type { FileAsset } from '@shared/types/document'
 import { ffmpegBin, ffprobeBin } from '../ffmpeg/bin-paths'
+import { SOURCE_AUDIO_CLOCK } from '../ffmpeg/audio-clock'
 import { mediaCacheKey } from './media-cache'
 
 if (ffmpegBin) ffmpeg.setFfmpegPath(ffmpegBin)
@@ -62,6 +63,7 @@ export async function extractPcm16k(
       ffmpeg(filePath)
         .seekInput(Math.max(0, inPoint))
         .duration(Math.max(0.1, outPoint - inPoint))
+        .audioFilters(SOURCE_AUDIO_CLOCK)
         .audioChannels(1)
         .audioFrequency(16000)
         .outputOptions(['-f', 'f32le', '-acodec', 'pcm_f32le'])
@@ -83,6 +85,7 @@ export async function waveform(filePath: string, buckets = 400): Promise<number[
     await new Promise<void>((resolve, reject) => {
       ffmpeg(filePath)
         .noVideo()
+        .audioFilters(SOURCE_AUDIO_CLOCK)
         .audioChannels(1)
         .audioFrequency(8000)
         .outputOptions(['-f', 's16le', '-acodec', 'pcm_s16le'])
@@ -161,7 +164,7 @@ export function detectSilences(
     }
     signal?.addEventListener('abort', abort, { once: true })
     cmd
-      .audioFilters(`silencedetect=noise=${noiseDb}dB:d=${minDuration}`)
+      .audioFilters(`${SOURCE_AUDIO_CLOCK},silencedetect=noise=${noiseDb}dB:d=${minDuration}`)
       .outputOptions(['-f', 'null'])
       .output(process.platform === 'win32' ? 'NUL' : '/dev/null')
       .on('start', () => { if (signal?.aborted) cmd.kill('SIGKILL') })
@@ -216,7 +219,7 @@ const proxyJobs = new Map<string, Promise<string>>()
 // Builds a persistent, edit-friendly H.264 copy. Its cache key includes the
 // source size and mtime, so replacing the original can never reuse a stale proxy.
 export async function createProxy(filePath: string): Promise<string> {
-  const key = await mediaCacheKey(filePath, 'preview-proxy-v1:960x540:h264-crf28')
+  const key = await mediaCacheKey(filePath, 'preview-proxy-v2:960x540:h264-crf28')
   const existingJob = proxyJobs.get(key)
   if (existingJob) return existingJob
 
@@ -236,6 +239,7 @@ export async function createProxy(filePath: string): Promise<string> {
           .outputOptions([
             '-map 0:v:0',
             '-map 0:a?',
+            `-af ${SOURCE_AUDIO_CLOCK}`,
             "-vf scale='min(960,iw)':'min(540,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2",
             ...(hardware.nvenc ? ['-c:v h264_nvenc', '-preset p4', '-rc vbr', '-cq 28', '-b:v 0'] : ['-c:v libx264', '-preset veryfast', '-crf 28']),
             `-threads ${Math.min(8, hardware.threads)}`,

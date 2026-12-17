@@ -20,6 +20,7 @@ import { ClipPanControl, SoundControls, VolumeControl, VolumePoints } from './Au
 import { ColorScopes } from './ColorScopes'
 import { ClipSpeedControl, ClipSpeedRampControl } from './ClipSpeedControls'
 import { ClipMotionEditor } from './ClipMotionEditor'
+import { MotionButton } from './MotionTracking'
 import { ClipTiming } from './ClipTiming'
 import { PreviewNote } from './PreviewNote'
 import { SourceTrimEditor } from './SourceTrimEditor'
@@ -346,7 +347,7 @@ export function VideoColorTab({ clip, locked }: VideoTabProps) {
           </Button>
           {adj.lutPath && <IconButton size="sm" variant="ghost" icon={IconQuitar} label="Quitar LUT" disabled={locked} disabledReason="La pista está bloqueada" onClick={() => setAdjust({ lutPath: undefined })} />}
         </div>
-        <PreviewNote id={lutNote}>La LUT solo se aplica en el MP4 exportado.</PreviewNote>
+        <PreviewNote id={lutNote} reference>La LUT solo se ve con precisión en el MP4. El visor rápido aproxima las LUT 3D compatibles.</PreviewNote>
       </Section>
     </TabBody>
   )
@@ -365,6 +366,10 @@ export function VideoMovimientoTab({ clip, locked }: VideoTabProps) {
   return (
     <TabBody>
       <ClipMotionEditor key={`motion:${clip.id}`} clip={clip} locked={locked} />
+      <Section title="Anclar a un sujeto" icon={IconMovimiento}>
+        <MotionButton clipId={clip.id} />
+        <p className="text-label text-tx3">Sigue un detalle del video que hay debajo. Crea puntos de posición y conserva el giro, la escala y la opacidad.</p>
+      </Section>
 
       <Section
         title={`Fotogramas clave${hasKfs ? ` (${frames.length})` : ''}`}
@@ -437,7 +442,7 @@ export function VideoMasTab({ clip, locked }: VideoTabProps) {
           describedBy={stabilizationNote}
           onChange={(enabled) => updateClip(clip.id, { stabilization: { enabled, strength: stabilization?.strength ?? 0.5, smoothing: stabilization?.smoothing ?? 0.5 } })}
         />
-        <PreviewNote id={stabilizationNote}>La vista previa solo muestra el recorte. El MP4 aplica la estabilización de movimiento.</PreviewNote>
+        <PreviewNote id={stabilizationNote} reference>El visor rápido solo muestra el recorte. Comprueba el movimiento estabilizado en la prueba del MP4.</PreviewNote>
         {stabilization?.enabled && (
           <>
             <Slider disabled={locked} label="Fuerza" value={stabilization.strength} min={0} max={1} step={0.01} display={`${Math.round(stabilization.strength * 100)} %`} describedBy={stabilizationNote} onChange={(strength) => updateCoalesced(clip.id, { stabilization: { ...stabilization, strength } }, 'stabilization.strength')} />

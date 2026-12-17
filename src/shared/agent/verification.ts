@@ -7,7 +7,9 @@ import type {
   VideoClip
 } from '../types/document'
 import { clipTimelineEnd, projectDuration } from '../document/ops'
-import { requestedFontWeight, resolveTextFont } from '../subtitles/text-style'
+import { textOffsetAt } from '../document/motion-path'
+import { displayText, requestedFontWeight, resolveTextFont } from '../subtitles/text-style'
+import { DEFAULT_TEXT_MAX_WIDTH, wrapText } from '../subtitles/wrap'
 
 export type VerificationSeverity = 'error' | 'warning' | 'info'
 
@@ -128,7 +130,7 @@ function validateSubtitle(
     issues.push({ severity: 'error', code: 'subtitle.invalid_style', message: 'Subtitle style is missing.', timestamp: clip.start, clipId: clip.id, trackId: track.id })
     return
   }
-  const { x, y, fontSize, maxWidth = 0.9 } = clip.style
+  const { x, y, fontSize, maxWidth = DEFAULT_TEXT_MAX_WIDTH, align } = clip.style
   const finite = [x, y, fontSize, maxWidth].every(Number.isFinite)
   if (!finite || fontSize <= 0 || maxWidth <= 0) {
     issues.push({ severity: 'error', code: 'subtitle.invalid_style', message: 'Subtitle position, size, or maxWidth is invalid.', timestamp: clip.start, clipId: clip.id, trackId: track.id })
@@ -145,10 +147,31 @@ function validateSubtitle(
       : `Weight ${requested} is not bundled for “${family}”. Using weight ${font.weight}.`
     issues.push({ severity: 'warning', code: 'subtitle.font_weight_not_bundled', message, timestamp: clip.start, clipId: clip.id, trackId: track.id, details: { family, requested, resolved: font.weight } })
   }
-  const estimatedWidth = Math.min(maxWidth, (clip.text.length * fontSize * 0.58) / Math.max(1, doc.canvas.width))
-  const estimatedHeight = (fontSize * 1.25) / Math.max(1, doc.canvas.height)
-  if (x - estimatedWidth / 2 < 0 || x + estimatedWidth / 2 > 1 || y - estimatedHeight / 2 < 0 || y + estimatedHeight / 2 > 1) {
-    issues.push({ severity: 'warning', code: 'subtitle.outside_canvas', message: 'Subtitle bounds extend outside the canvas.', timestamp: clip.start, clipId: clip.id, trackId: track.id, details: { x, y, estimatedWidth, estimatedHeight } })
+  // Main has no canvas. Estimate glyph widths but use the preview's wrapping,
+  // line height and horizontal anchor, including left-aligned lower thirds.
+  const width = Math.max(1, doc.canvas.width)
+  const measure = (text: string) => text.length * fontSize * 0.58
+  const lines = wrapText(displayText(clip.text ?? '', clip.style), maxWidth * width, measure)
+  const estimatedWidth = lines.reduce((max, line) => Math.max(max, measure(line)), 0) / width
+  const lineHeight = fontSize * (clip.animIn === 'reel-title' ? 1.02 : 1.2)
+  const estimatedHeight = lines.length * lineHeight / Math.max(1, doc.canvas.height)
+  const anchor = estimatedWidth * (align === 'left' ? 0 : align === 'right' ? 1 : 0.5)
+  const pad = clip.style.background ? fontSize * 0.25 / width : 0
+  // The path is piecewise linear. Check its endpoints once, including an
+  // interpolated end if the owner shortened a clip after applying tracking.
+  const duration = clip.end - clip.start
+  const points = clip.motionPath?.length
+    ? [{ t: 0, ...textOffsetAt(clip.motionPath, 0) },
+      ...clip.motionPath.filter(p => p.t > 0 && p.t < duration),
+      { t: duration, ...textOffsetAt(clip.motionPath, duration) }]
+    : [{ t: 0, dx: 0, dy: 0 }]
+  for (const { dx, dy, t } of points) {
+    const left = x + dx - anchor
+    if (left - pad >= 0 && left + estimatedWidth + pad <= 1 &&
+        y + dy - estimatedHeight / 2 >= 0 && y + dy + estimatedHeight / 2 <= 1) continue
+    issues.push({ severity: 'warning', code: 'subtitle.outside_canvas', message: 'Estimated text bounds extend outside the canvas. Check the preview.',
+      timestamp: clip.start + t, clipId: clip.id, trackId: track.id, details: { x: x + dx, y: y + dy, align, estimatedWidth, estimatedHeight } })
+    break
   }
   for (const word of clip.words ?? []) {
     if (!Number.isFinite(word.start) || !Number.isFinite(word.end) || word.start < 0 || word.end <= word.start || word.end > clip.end - clip.start + EPSILON) {

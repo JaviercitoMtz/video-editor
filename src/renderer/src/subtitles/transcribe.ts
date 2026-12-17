@@ -87,7 +87,7 @@ function getWorker(): Worker {
 
 export interface TranscribeOptions {
   language?: string // ISO code ('es', 'en', …); undefined/'auto' = detect
-  model?: string // hub id ('Xenova/whisper-base'); default whisper-tiny
+  model?: string // shorthand or explicit hub id, default tiny with word timing
   device?: 'wasm' | 'webgpu' // default: webgpu for large models, wasm otherwise
   signal?: AbortSignal
 }

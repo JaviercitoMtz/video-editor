@@ -1,5 +1,5 @@
 import type { Asset, VideoClip } from '../types/document'
-import { clipSpeed } from './ops'
+import { clipSpeed } from './clip-timing'
 import { isStillAsset } from './visual-source'
 
 export function videoSpeed(clip: VideoClip, type: Asset['type']): number {

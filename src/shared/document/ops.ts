@@ -6,8 +6,12 @@ import { produce } from 'immer'
 import { PROJECT_SCHEMA_VERSION } from '../types/document'
 import { isStillAsset } from './visual-source'
 import { sampleClipProps } from './keyframes'
+import { clipSpeed, clipTimelineDuration, clipTimelineEnd } from './clip-timing'
+import { multicamAt, planMulticamGroup } from './multicam'
+import { trimRegion, trimTextMotion } from './motion-path'
 import { sampleEffect } from './effects'
 import { migrateProjectTypography } from '../subtitles/text-style'
+import type { SubtitleCue } from '../subtitles/files'
 import type {
   ProjectDocument,
   Asset,
@@ -126,10 +130,15 @@ function cropClipAutomation(clip: AnyClip, kind: TrackKind, from: number, to: nu
     audio.volumeKeyframes = cropScalarKeyframes(audio.volumeKeyframes, from, to)
   } else if (kind === 'text') {
     const text = clip as TextClip
+    if (text.motionPath?.length) text.motionPath = trimTextMotion(text.motionPath, from, to)
     text.words = cropWords(text.words, from, to)
     if (text.words?.length) text.text = text.words.map((word) => word.text).join(' ').trim()
   } else if (kind === 'effect') {
     const effectClip = clip as Extract<AnyClip, { effect: object }>
+    const region = effectClip.effect.region
+    if (region?.keyframes?.length) {
+      effectClip.effect = { ...effectClip.effect, region: trimRegion(region, from, to) }
+    }
     if (effectClip.effect.intensityKeyframes?.length) {
       effectClip.effect = {
         ...effectClip.effect,
@@ -178,8 +187,14 @@ export function normalizeProjectDocument(doc: ProjectDocument): ProjectDocument 
     const usedSequenceIds = new Set<string>()
     const stillIds = new Set(d.assets.filter((asset) => isStillAsset(asset.type)).map((asset) => asset.id))
     for (const track of d.tracks) {
-      track.gain = Math.max(0, Math.min(2, Number.isFinite(track.gain) ? (track.gain ?? 1) : 1))
-      track.pan = Math.max(-1, Math.min(1, Number.isFinite(track.pan) ? (track.pan ?? 0) : 0))
+      // Omitted mix values already play at unity and center. Materializing them
+      // on open changes the revision and invalidates plans for an unchanged file.
+      if (track.gain !== undefined) {
+        track.gain = Number.isFinite(track.gain) ? Math.max(0, Math.min(2, track.gain)) : 1
+      }
+      if (track.pan !== undefined) {
+        track.pan = Number.isFinite(track.pan) ? Math.max(-1, Math.min(1, track.pan)) : 0
+      }
       const resizedStills: TimedClip[] = []
       for (const clip of track.clips as AnyClip[]) {
         if (clip.sequenceId && !validSequenceIds.has(clip.sequenceId)) clip.sequenceId = undefined
@@ -320,6 +335,28 @@ export function addTrack(doc: ProjectDocument, kind: TrackKind): ProjectDocument
   })
 }
 
+// A subtitle file is an additive edit. Build a single new track in one pass,
+// without re-sorting the timeline or recording history for each cue.
+export function addSubtitleTrack(
+  doc: ProjectDocument, cues: readonly SubtitleCue[], style: TextClip['style'], offset: number, sequenceId: string | null
+): ProjectDocument {
+  if (!cues.length) return doc
+  const clips: TextClip[] = cues.map(cue => {
+    const start = cue.start + offset
+    const end = cue.end + offset
+    if (offset < 0 || !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+      throw new InputError(validationIssue('importSubtitles.at', 'a valid offset in timeline seconds', offset))
+    }
+    return { id: genId('text'), start, end, text: cue.text, source: 'subtitle', style: { ...style },
+      sequenceId: sequenceId ?? undefined }
+  })
+  const next = addTrack(doc, 'text')
+  return produce(next, draft => {
+    const track = draft.tracks.filter(t => t.kind === 'text').at(-1)!
+    track.clips = clips
+  })
+}
+
 // Remove a track (and its clips). The last video/audio/text track stays — the
 // editors and engines assume at least one of each exists. Effect tracks are
 // optional, so the last one may go.
@@ -384,20 +421,7 @@ export function removeMarker(doc: ProjectDocument, markerId: string): ProjectDoc
   })
 }
 
-export function clipSpeed(clip: AnyClip): number {
-  if ('outPoint' in clip && clip.speed && clip.speed > 0) return clip.speed
-  return 1
-}
-
-export function clipTimelineDuration(clip: AnyClip): number {
-  if ('outPoint' in clip) return (clip.outPoint - clip.inPoint) / clipSpeed(clip)
-  return clip.end - clip.start
-}
-
-export function clipTimelineEnd(clip: AnyClip): number {
-  if ('outPoint' in clip) return clip.start + clipTimelineDuration(clip)
-  return clip.end
-}
+export { clipSpeed, clipTimelineDuration, clipTimelineEnd }
 
 export function projectDuration(doc: ProjectDocument): number {
   let max = 0
@@ -674,93 +698,83 @@ export function applySpeedRampWithResult(
 }
 
 export function createMulticamGroup(
-  doc: ProjectDocument,
-  clipIds: string[]
+  doc: ProjectDocument, clipIds: string[], offsets?: Record<string, number>, sequenceId?: string | null
 ): ProjectDocument {
-  const ids = new Set(clipIds)
-  const selected = doc.tracks
-    .filter((track) => track.kind === 'video')
-    .flatMap((track) => track.clips)
-    .filter((clip) => ids.has(clip.id))
-  if (selected.length < 2) return doc
-  const firstStart = selected[0].start
-  const firstEnd = clipTimelineEnd(selected[0])
-  if (
-    selected.some(
-      (clip) =>
-        Math.abs(clip.start - firstStart) > 1e-3 ||
-        Math.abs(clipTimelineEnd(clip) - firstEnd) > 1e-3
-    )
-  ) {
-    return doc
-  }
+  const plan = planMulticamGroup(doc, clipIds, offsets, sequenceId)
+  if (!plan.cameras) return doc
   const groupId = genId('multicam')
   const segmentId = genId('mcseg')
+  const members = new Map<string, { membership: MulticamMembership; shift: number }>()
+  for (const { video, angle, audio, shift } of plan.cameras) {
+    const member = { membership: { groupId, segmentId, angle, active: angle === 1 }, shift }
+    members.set(video.id, member)
+    if (audio) members.set(audio.id, member)
+  }
   return produce(doc, (d) => {
-    let angle = 1
-    const linkedAngles = new Map<string, MulticamMembership>()
     for (const track of d.tracks) {
-      if (track.kind !== 'video') continue
+      if (track.kind !== 'video' && track.kind !== 'audio') continue
       for (const clip of track.clips) {
-        if (!ids.has(clip.id)) continue
-        clip.multicam = { groupId, segmentId, angle, active: angle === 1 }
-        if (clip.linkId) linkedAngles.set(clip.linkId, { ...clip.multicam })
-        angle++
-      }
-    }
-    for (const track of d.tracks) {
-      if (track.kind !== 'audio') continue
-      for (const clip of track.clips) {
-        if (clip.linkId && linkedAngles.has(clip.linkId)) {
-          clip.multicam = { ...linkedAngles.get(clip.linkId)! }
-        }
+        const member = members.get(clip.id)
+        if (!member) continue
+        clip.multicam = { ...member.membership }
+        if (!offsets) continue
+        const from = plan.start - clip.start + member.shift
+        const to = plan.end - clip.start + member.shift
+        const last = Math.abs(to - clipTimelineDuration(clip)) < 1e-6
+        if (from > 1e-6 || !last) retimeRampPiece(clip, track.kind, from, to, 1, from < 1e-6, last)
+        clip.start = plan.start
+        clip.outPoint = Math.min(clip.outPoint, clip.inPoint + to * clipSpeed(clip))
+        clip.inPoint += Math.max(0, from) * clipSpeed(clip)
       }
     }
   })
 }
 
-// Split the current multicam segment at `atTime`, then activate one camera on
-// the new right-hand segment. This is the familiar live "cut to angle" edit.
+// Split only the validated segment and explicit A/V partners. The general
+// split operation also guesses legacy audio links by matching source times.
 export function cutMulticamAngle(
-  doc: ProjectDocument,
-  groupId: string,
-  angle: number,
-  atTime: number
+  doc: ProjectDocument, groupId: string, angle: number, atTime: number, sequenceId?: string | null
 ): ProjectDocument {
-  const at = Math.max(0, atTime)
-  const current = doc.tracks
-    .filter((track) => track.kind === 'video')
-    .flatMap((track) => track.clips)
-    .filter(
-      (clip) =>
-        clip.multicam?.groupId === groupId &&
-        at >= clip.start &&
-        at < clipTimelineEnd(clip)
-    )
-  if (current.length === 0 || !current.some((clip) => clip.multicam?.angle === angle)) return doc
-  const oldSegmentId = current[0].multicam!.segmentId
-  let next = doc
-  for (const clip of current) {
-    if (at > clip.start + 1e-4 && at < clipTimelineEnd(clip) - 1e-4) {
-      next = splitClip(next, clip.id, at)
-    }
+  return editMulticamSegment(doc, groupId, atTime, sequenceId, angle)
+}
+
+/** A blade cut keeps the active angle and splits every camera and explicit mic.
+ * Changing angle at an existing seam only switches that segment. */
+function editMulticamSegment(
+  doc: ProjectDocument, groupId: string, atTime: number, sequenceId?: string | null, angle?: number
+): ProjectDocument {
+  const plan = multicamAt(doc, groupId, atTime, sequenceId)
+  if (!plan.cameras) return doc
+  const target = plan.cameras.find(c => angle === undefined ? c.video.multicam!.active : c.angle === angle)
+  if (!target || (angle !== undefined && (target.track.hidden || target.video.multicam!.active))) return doc
+  const split = atTime > plan.start + 1e-6
+  if (!split && angle === undefined) return doc
+  const segmentId = split ? genId('mcseg') : target.video.multicam!.segmentId
+  const members = new Map<string, string | undefined>()
+  for (const { video, audio } of plan.cameras) {
+    const link = audio && genId('link')
+    members.set(video.id, link)
+    if (audio) members.set(audio.id, link)
   }
-  const newSegmentId = genId('mcseg')
-  return produce(next, (d) => {
+  return produce(doc, (d) => {
     for (const track of d.tracks) {
       if (track.kind !== 'video' && track.kind !== 'audio') continue
-      for (const clip of track.clips) {
-        if (
-          clip.multicam?.groupId === groupId &&
-          clip.multicam.segmentId === oldSegmentId &&
-          clip.start >= at - 1e-4
-        ) {
-          clip.multicam = {
-            ...clip.multicam,
-            segmentId: newSegmentId,
-            active: clip.multicam.angle === angle
-          }
+      for (let i = track.clips.length - 1; i >= 0; i--) {
+        const clip = track.clips[i]
+        if (!members.has(clip.id)) continue
+        const multicam = { ...clip.multicam!, segmentId, active: clip.multicam!.angle === target.angle }
+        if (!split) {
+          clip.multicam = multicam
+          continue
         }
+        const duration = clipTimelineDuration(clip)
+        const t = atTime - clip.start
+        const source = clip.inPoint + t * clipSpeed(clip)
+        const right = { ...clip, id: genId('clip'), start: atTime, inPoint: source, linkId: members.get(clip.id), multicam }
+        retimeRampPiece(right, track.kind, t, duration, 1, false, true)
+        retimeRampPiece(clip, track.kind, 0, t, 1, true, false)
+        clip.outPoint = source
+        ;(track.clips as TimedClip[]).splice(i + 1, 0, right)
       }
     }
   })
@@ -872,6 +886,10 @@ export function splitClip(
   const found = findClip(doc, clipId)
   if (!found || !Number.isFinite(atTime)) return doc
   const seed = found.clip
+  if ('multicam' in seed && seed.multicam) {
+    if (atTime <= seed.start || atTime >= clipTimelineEnd(seed)) return doc
+    return editMulticamSegment(doc, seed.multicam.groupId, atTime, seed.sequenceId ?? null)
+  }
   const family = editFamily(doc, seed, true)
   if ('outPoint' in seed && !seed.linkId) {
     const trackKind = family[0].track.kind
@@ -2042,6 +2060,27 @@ export interface TimeRange {
   end: number
 }
 
+// Before turning keep-ranges into a ripple delete, make sure they retain
+// real content. If the timeline has media, a title over a gap is not enough.
+// A project made entirely of titles is still editable.
+export function rangesKeepMaterial(doc: ProjectDocument, ranges: readonly TimeRange[], sequenceId?: string | null): boolean {
+  if (!ranges.length) return false
+  const inScope = (clip: AnyClip) => sequenceId === undefined || (clip.sequenceId ?? null) === sequenceId
+  const hasMedia = doc.tracks.some(t => (t.kind === 'video' || t.kind === 'audio') && t.clips.some(inScope))
+  for (const track of doc.tracks) {
+    if (track.kind === 'effect' || (hasMedia && track.kind === 'text')) continue
+    for (const clip of track.clips) {
+      if (!inScope(clip)) continue
+      const end = clipTimelineEnd(clip)
+      for (const range of ranges) {
+        if (range.start <= clip.start && end <= range.end) return true
+        if (Math.min(end, range.end) - Math.max(clip.start, range.start) >= MIN_CLIP - MOVE_EPSILON) return true
+      }
+    }
+  }
+  return false
+}
+
 // Normalize ranges: clamp, drop empties, sort, merge overlaps.
 export function mergeTimeRanges(ranges: TimeRange[]): TimeRange[] {
   const sorted = ranges
@@ -2074,7 +2113,7 @@ export function collapsedSeams(ranges: TimeRange[]): number[] {
 // clips crossing a range edge are cut, content fully inside is removed, and
 // everything after the range shifts left to close the gap — across every
 // track, so video and its detached audio stay in sync. Overlapping ranges
-// are merged; resulting slivers shorter than MIN_CLIP are dropped.
+// are merged. Drop tiny remnants of a trim, never existing short clips.
 export function removeTimeRanges(
   doc: ProjectDocument,
   ranges: TimeRange[],
@@ -2085,14 +2124,19 @@ export function removeTimeRanges(
   return produce(doc, (d) => {
     // Back to front so earlier ranges aren't invalidated by the shifts.
     for (const r of merged.reverse()) {
-      if (!sequenceId && d.markers) {
+      if (!sequenceId && d.markers?.some(marker => marker.time >= r.start)) {
         d.markers = d.markers.filter(m => m.time < r.start || m.time >= r.end)
         for (const marker of d.markers) if (marker.time >= r.end) marker.time -= r.end - r.start
       }
       const cut = r.end - r.start
       const tailLinks = new Map<string, string>()
+      const tailSegments = new Map<string, string>()
       for (const track of d.tracks) {
         const next: AnyClip[] = []
+        const keepFragment = (clip: AnyClip): void => {
+          if (clipTimelineDuration(clip) >= MIN_CLIP - MOVE_EPSILON) next.push(clip)
+        }
+        let changed = false
         for (const c of track.clips as AnyClip[]) {
           // Undefined preserves the whole-project operation. Null selects the main sequence.
           if (sequenceId !== undefined && (c.sequenceId ?? null) !== sequenceId) {
@@ -2105,7 +2149,10 @@ export function removeTimeRanges(
           const speed = clipSpeed(c)
           if (ce <= r.start) {
             next.push(c)
-          } else if (cs >= r.end) {
+            continue
+          }
+          changed = true
+          if (cs >= r.end) {
             c.start -= cut
             if ('end' in c) c.end -= cut
             next.push(c)
@@ -2127,24 +2174,32 @@ export function removeTimeRanges(
                     })())
                   : undefined
               }
+              if (c.multicam) {
+                // Every angle and its linked mic must share a fresh segment on
+                // the other side of the seam, including cuts from a transcript.
+                const id = c.multicam.segmentId
+                const segmentId = tailSegments.get(id) ?? genId('mcseg')
+                tailSegments.set(id, segmentId)
+                tail.multicam = { ...c.multicam, segmentId }
+              }
               cropClipAutomation(tail, track.kind, r.end - cs, oldDuration)
-              next.push(tail)
+              keepFragment(tail)
               cropClipAutomation(c, track.kind, 0, r.start - cs)
               c.outPoint = c.inPoint + (r.start - cs) * speed
             } else {
               const tail = { ...c, id: genId('text'), start: r.start, end: r.start + (ce - r.end) }
               cropClipAutomation(tail, track.kind, r.end - cs, oldDuration)
-              next.push(tail)
+              keepFragment(tail)
               cropClipAutomation(c, track.kind, 0, r.start - cs)
               c.end = r.start
             }
-            next.push(c)
+            keepFragment(c)
           } else if (cs < r.start) {
             // crosses the range start — keep the head
             cropClipAutomation(c, track.kind, 0, r.start - cs)
             if ('outPoint' in c) c.outPoint = c.inPoint + (r.start - cs) * speed
             else c.end = r.start
-            next.push(c)
+            keepFragment(c)
           } else {
             // crosses the range end — keep the tail, landed at the seam
             cropClipAutomation(c, track.kind, r.end - cs, oldDuration)
@@ -2155,13 +2210,12 @@ export function removeTimeRanges(
               c.end = r.start + (ce - r.end)
               c.start = r.start
             }
-            next.push(c)
+            keepFragment(c)
           }
         }
+        if (!changed) continue
         next.sort((a, b) => a.start - b.start)
-        ;(track as { clips: AnyClip[] }).clips = next.filter(
-          (c) => clipTimelineDuration(c) >= MIN_CLIP
-        )
+        ;(track as { clips: AnyClip[] }).clips = next
       }
     }
   })

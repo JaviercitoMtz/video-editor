@@ -34,6 +34,22 @@ describe('editor store', () => {
     useEditorStore.getState().setDoc(seeded())
   })
 
+  it('preserves an earlier locked one-frame effect and does not record cuts after the end', () => {
+    const st = useEditorStore.getState()
+    st.addEffect({ type: 'flash' }, 0, 1 / 30)
+    const fx = useEditorStore.getState().doc.tracks.find(t => t.kind === 'effect')!
+    st.updateTrackState(fx.id, { locked: true })
+    const before = useEditorStore.getState()
+    st.removeRanges([{ start: 20, end: 21 }])
+    expect(useEditorStore.getState().past).toBe(before.past)
+    expect(useEditorStore.getState().doc).toBe(before.doc)
+    st.removeRanges([{ start: 2, end: 3 }])
+    expect(videoClips()).toHaveLength(2)
+    expect(useEditorStore.getState().doc.tracks.find(t => t.id === fx.id)?.clips).toEqual(fx.clips)
+    st.undo()
+    expect(useEditorStore.getState().doc).toEqual(before.doc)
+  })
+
   it('distinguishes an incidental ripple move from a direct owner move of an agent clip', () => {
     const doc = structuredClone(seeded())
     const track = doc.tracks.find(t => t.kind === 'text')!
@@ -339,6 +355,32 @@ describe('editor store', () => {
     expect(useEditorStore.getState().doc).toBe(before)
     expect(useEditorStore.getState().moveFeedback?.actual.start).toBe(4)
     expect(useEditorStore.getState().movePreviewActive).toBe(true)
+  })
+
+  it('cannot paste a dangling asset after project replacement, asset deletion or history navigation', () => {
+    const store = useEditorStore.getState()
+    const empty = createProject({ name: 'Other', width: 1920, height: 1080 })
+    store.copy('c1')
+    const stale = useEditorStore.getState().clipboard
+    store.setDoc(empty)
+    expect(useEditorStore.getState().clipboard).toBeNull()
+    useEditorStore.setState({ clipboard: stale })
+    const active = useEditorStore.getState()
+    store.paste()
+    expect(useEditorStore.getState()).toMatchObject({ clipboard: null, selectedClipId: null, past: [], timelineEditError: expect.any(String) })
+    expect(useEditorStore.getState().doc).toBe(active.doc)
+    store.replaceDoc(seeded())
+    store.copy('c1')
+    store.undo()
+    expect(useEditorStore.getState().clipboard).toBeNull()
+    store.redo()
+    store.copy('c1')
+    store.removeAsset('a1')
+    expect(useEditorStore.getState().clipboard).toBeNull()
+    store.setDoc(seeded())
+    store.copy('c1')
+    store.replaceDoc(empty)
+    expect(useEditorStore.getState().clipboard).toBeNull()
   })
 
   it('copy/paste clones the clip at the playhead on the same track', () => {

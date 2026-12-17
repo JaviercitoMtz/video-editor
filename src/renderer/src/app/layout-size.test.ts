@@ -1,7 +1,17 @@
 import { expect, it } from 'vitest'
-import { readLayoutSize } from './layout-size'
+import { readLayoutSize, timelineLimits } from './layout-size'
 
 const range = { min: 22, max: 65 }
+
+it('preserves the normal range and a reachable panel after zooming a 65% timeline', () => {
+  expect(timelineLimits(900)).toEqual(range)
+  expect(timelineLimits(640).max).toBe(65)
+  for (const height of [320, 360, 384, 432, 480, 512, 640]) {
+    const { min, max } = timelineLimits(height)
+    expect(min).toBeLessThanOrEqual(max)
+    expect(height - height * max / 100 - 49).toBeGreaterThanOrEqual(158)
+  }
+})
 const read = (values: Record<string, string>) => readLayoutSize({
   getItem: (key: string) => values[key] ?? null
 }, 'new', range, 'old')

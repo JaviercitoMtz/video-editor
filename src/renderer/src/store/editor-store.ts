@@ -1,7 +1,12 @@
 import { create } from 'zustand'
 import { mediaTarget, type MediaTargets } from '../timeline/media-target'
+import type { SubtitleCue } from '@shared/subtitles/files'
+import { cutTranscriptRange, type TranscriptCutReason } from '@shared/subtitles/transcript-editing'
+import { clipIssue } from '@shared/document/validation'
+import { pasteAttributes as pasteAttributesOp, type AttributeGroup, type AttributeSource } from '@shared/document/attributes'
 import type {
   ProjectDocument,
+  DocumentTarget,
   Asset,
   AnyClip,
   TrackKind,
@@ -21,6 +26,7 @@ import {
   addAsset as addAssetOp,
   updateAsset as updateAssetOp,
   addClipToTrack,
+  addSubtitleTrack,
   addVideoFreeze,
   addTrack as addTrackOp,
   removeTrack as removeTrackOp,
@@ -124,6 +130,7 @@ export interface EditorState {
   updateAsset: (assetId: string, patch: Partial<Omit<Asset, 'id'>>) => void
   removeAsset: (assetId: string) => void
   addClip: (trackId: string, clip: AnyClip) => void
+  importSubtitles: (cues: readonly SubtitleCue[], style: TextClip['style'], offset: number) => void
   placeClip: (trackId: string | undefined, clip: TimedClip) => void
   split: (clipId: string, atTime?: number) => void
   trim: (clipId: string, edge: 'in' | 'out', delta: number, assetDuration?: number) => void
@@ -152,11 +159,13 @@ export interface EditorState {
   // effect track on first use.
   addEffect: (effect: ClipEffect, at?: number, duration?: number) => void
   removeRanges: (ranges: TimeRange[], sequenceId?: string | null) => void
+  cutTranscript: (range: TimeRange, target: DocumentTarget) => TranscriptCutReason | undefined
   upsertKeyframe: (clipId: string, kf: Keyframe) => void
   upsertKeyframeCoalesced: (clipId: string, kf: Keyframe, fieldKey: string) => void
   removeKeyframe: (clipId: string, t: number) => void
   copy: (clipId: string) => void
   paste: () => void
+  pasteAttributes: (source: AttributeSource, clipIds: string[], groups: AttributeGroup[]) => string[]
   updateClip: (clipId: string, patch: Partial<AnyClip>) => ClipEditResult
   updateClipCoalesced: (clipId: string, patch: Partial<AnyClip>, fieldKey: string) => ClipEditResult
   addTrack: (kind: TrackKind) => void
@@ -180,6 +189,8 @@ export interface EditorState {
   removeMarker: (markerId: string) => void
   applySpeedRamp: (clipId: string, speeds: number[]) => ClipEditResult
   createMulticamFromSelection: () => void
+  groupMulticamSelection: (offsets?: Record<string, number>) => void
+  groupMulticam: (videoIds: string[], offsets?: Record<string, number>) => void
   cutMulticamAngle: (groupId: string, angle: number, at?: number) => void
   createNestedSequence: (name?: string) => void
   enterSequence: (sequenceId: string | null) => void
@@ -280,6 +291,13 @@ function recordClipOrigin(before: ProjectDocument, after: ProjectDocument, indir
     return { ...track, clips } as typeof track
   })
   return changed ? { ...after, tracks } : after
+}
+
+// Text and timeline effects are self-contained. A copied media clip is only
+// valid while the original asset belongs to this project.
+function mediaClipboardWithout(clipboard: EditorState['clipboard'], removedAssetId?: string): EditorState['clipboard'] {
+  if (!clipboard || !('assetId' in clipboard.clip)) return clipboard
+  return removedAssetId === undefined || clipboard.clip.assetId === removedAssetId ? null : clipboard
 }
 
 function restoreHistoryDocument(snapshot: ProjectDocument, assets: Asset[]): ProjectDocument {
@@ -444,6 +462,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
     removeAsset: (assetId) =>
       set({
         doc: removeAssetOp(get().doc, assetId),
+        clipboard: mediaClipboardWithout(get().clipboard, assetId),
         past: [],
         future: [],
         selectedClipId: null,
@@ -470,6 +489,10 @@ export const useEditorStore = create<EditorState>((write, get) => {
         }
         return next
       }, 'El clip necesita un intervalo válido para entrar en la pista.')
+    },
+    importSubtitles: (cues, style, offset) => {
+      const { activeSequenceId } = get()
+      commit(doc => addSubtitleTrack(doc, cues, style, offset, activeSequenceId))
     },
     placeClip: (trackId, clip) => {
       const { doc, placementMode, activeSequenceId, selectedClipId, mediaTargets } = get()
@@ -733,6 +756,22 @@ export const useEditorStore = create<EditorState>((write, get) => {
       if (ranges.length === 0 || rippleTouchesLockedTrack(get().doc, earliest, sequenceId)) return
       commit((d) => removeTimeRangesOp(d, ranges, sequenceId), undefined, true, true)
     },
+    cutTranscript: (range, target) => {
+      const state = get()
+      if ((state.gestureBase && clipOrigin.by !== 'agent') || state.movePreviewActive || state.doc.id !== target.documentId ||
+          state.documentRevision !== target.revision || state.documentSession !== target.session ||
+          state.activeSequenceId !== target.sequenceId) {
+        return 'revision_conflict'
+      }
+      const result = cutTranscriptRange(state.doc, target.sequenceId, range)
+      if (result.reason) return result.reason
+      // The right half receives a new ID. Protect it from regeneration just
+      // like the retained left half when the owner cuts a transcription.
+      const origin = clipOrigin.by === 'user' ? { ...clipOrigin, touchedByUser: true } : clipOrigin
+      withClipOrigin(origin, () => commit(() => result.doc, undefined, true, true))
+      const remaining = state.selectedClipIds.filter(id => findClip(result.doc, id))
+      set({ selectedClipId: remaining[0] ?? null, selectedClipIds: remaining, playhead: range.start, isPlaying: false })
+    },
     upsertKeyframe: (clipId, kf) => {
       if (!allEditable(get().doc, [clipId])) return
       commit((d) => upsertKeyframeOp(d, clipId, kf))
@@ -752,14 +791,25 @@ export const useEditorStore = create<EditorState>((write, get) => {
       if (!kind) return
       set({ clipboard: { clip: found.clip, trackId: found.trackId, trackKind: kind } })
     },
+    pasteAttributes: (source, clipIds, groups) => {
+      const result = pasteAttributesOp(get().doc, source, clipIds, groups, get().activeSequenceId)
+      commit(() => result.doc)
+      return result.updatedClipIds
+    },
     paste: () => {
       const { clipboard, doc, playhead } = get()
-      if (!clipboard) return
+      if (!clipboard) {
+        set({ timelineEditError: 'Copia un clip del proyecto antes de pegar.' })
+        return
+      }
       // Same track if it still exists, otherwise the first track of that kind.
       const track =
         doc.tracks.find((t) => t.id === clipboard.trackId) ??
         doc.tracks.find((t) => t.kind === clipboard.trackKind)
-      if (!track || track.kind !== clipboard.trackKind) return
+      if (!track || track.kind !== clipboard.trackKind || track.locked) {
+        set({ timelineEditError: 'Para pegar necesitas una pista compatible y desbloqueada.' })
+        return
+      }
       const newId = genId('clip')
       const src = clipboard.clip
       const clip: AnyClip =
@@ -774,9 +824,12 @@ export const useEditorStore = create<EditorState>((write, get) => {
               linkId: undefined,
               sequenceId: get().activeSequenceId ?? undefined
             }
-      if (track.locked) return
-      commit((d) => addClipToTrack(d, track.id, clip))
-      set({ selectedClipId: newId, selectedClipIds: [newId] })
+      if (clipIssue(clip, 'paste', track.kind, new Map(doc.assets.map(asset => [asset.id, asset])))) {
+        set({ clipboard: null, timelineEditError: 'El clip copiado ya no es válido en este proyecto. Vuelve a copiarlo.' })
+        return
+      }
+      applyTimelineEdit(d => addClipToTrack(d, track.id, clip), 'El clip copiado no cabe en esa pista.')
+      if (get().doc !== doc) set({ selectedClipId: newId, selectedClipIds: [newId] })
     },
     updateClip: (clipId, patch) => {
       const result = updateClipWithResult(get().doc, clipId, patch)
@@ -867,21 +920,24 @@ export const useEditorStore = create<EditorState>((write, get) => {
       }
       return result
     },
-    createMulticamFromSelection: () => {
-      const { doc, selectedClipIds } = get()
+    createMulticamFromSelection: () => get().groupMulticamSelection(),
+    groupMulticamSelection: (offsets) => {
+      const { doc, selectedClipIds, gestureBase } = get()
+      if (gestureBase) return
       const videoIds = selectedClipIds.filter((id) => clipTrack(doc, id)?.kind === 'video')
-      if (videoIds.length < 2 || !allEditable(doc, videoIds)) return
-      commit((current) => createMulticamGroupOp(current, videoIds))
-      set({ selectedClipId: videoIds[0], selectedClipIds: videoIds })
+      get().groupMulticam(videoIds, offsets)
+      if (get().doc !== doc) set({ selectedClipId: videoIds[0], selectedClipIds: selectionFor(get().doc, videoIds) })
+    },
+    groupMulticam: (videoIds, offsets) => {
+      const { activeSequenceId, gestureBase } = get()
+      if (gestureBase && clipOrigin.by !== 'agent') return
+      commit((current) => createMulticamGroupOp(current, videoIds, offsets, activeSequenceId))
     },
     cutMulticamAngle: (groupId, angle, at) => {
-      const groupIds = get().doc.tracks
-        .filter((track) => track.kind === 'video')
-        .flatMap((track) => track.clips)
-        .filter((clip) => clip.multicam?.groupId === groupId)
-        .map((clip) => clip.id)
-      if (!allEditable(get().doc, groupIds)) return
-      commit((doc) => cutMulticamAngleOp(doc, groupId, angle, at ?? get().playhead))
+      const { activeSequenceId, playhead, gestureBase } = get()
+      if (!gestureBase || clipOrigin.by === 'agent') {
+        commit((doc) => cutMulticamAngleOp(doc, groupId, angle, at ?? playhead, activeSequenceId))
+      }
     },
     createNestedSequence: (name) => {
       const { doc, selectedClipIds } = get()
@@ -1157,6 +1213,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
       set({
         doc: normalized,
         documentSession: ++session,
+        clipboard: mediaClipboardWithout(get().clipboard),
         past: [],
         future: [],
         selectedClipId: null,
@@ -1180,7 +1237,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
     },
     replaceDoc: (doc, preserveOrigins = true) => {
       commit(() => normalizeProjectDocument(doc), undefined, !preserveOrigins)
-      set({ selectedClipId: null, selectedClipIds: [], activeSequenceId: null })
+      set({ selectedClipId: null, selectedClipIds: [], activeSequenceId: null, clipboard: mediaClipboardWithout(get().clipboard) })
     },
     setDoc: (doc) => get().restoreAutosave(doc, null, true),
 
@@ -1200,6 +1257,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
       const restored = restoreHistoryDocument(previous, doc.assets)
       set({
         doc: restored,
+        clipboard: restored.id === doc.id ? get().clipboard : mediaClipboardWithout(get().clipboard),
         past: past.slice(0, -1),
         future: [doc, ...future],
         selectedClipId: null,
@@ -1222,6 +1280,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
       const restored = restoreHistoryDocument(next, doc.assets)
       set({
         doc: restored,
+        clipboard: restored.id === doc.id ? get().clipboard : mediaClipboardWithout(get().clipboard),
         past: [...past, doc],
         future: future.slice(1),
         selectedClipId: null,

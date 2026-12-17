@@ -24,7 +24,7 @@ import { PANEL_BODY_ID, PANELS, PanelRail, railTabId } from './PanelRail'
 import { PANEL_EVENT, PANEL_IDS, SOURCE_EVENT, isPanelId, type PanelId } from './panel-ids'
 import { Splitter } from './Splitter'
 import { Announcer } from './Announcer'
-import { readLayoutSize } from './layout-size'
+import { readLayoutSize, timelineLimits } from './layout-size'
 import { FOCUS_REGION_EVENT, focusRegion, nextRegion, regionElement, regionOf, type FocusRegionRequest } from './regions'
 
 // Distribution A (docs/interfaz.md, «Distribución de la ventana»):
@@ -143,7 +143,8 @@ export function Layout() {
   const rightMax = Math.max(RIGHT.min, Math.min(RIGHT.max, viewport.width - RAIL - (leftOpen ? left : 0) - MIN_VIEWER))
   const rightShown = Math.min(right, rightMax)
   const timelineKey = horizontal ? 'h' : 'v'
-  const timeline = clamp(timelineVh[timelineKey] ?? (horizontal ? 44 : 40), TIMELINE.min, TIMELINE.max)
+  const limits = timelineLimits(viewport.height)
+  const timeline = clamp(timelineVh[timelineKey] ?? (horizontal ? 44 : 40), limits.min, limits.max)
 
   const toggleLeft = useCallback((): void => {
     setViewerOnly(false)
@@ -361,7 +362,7 @@ export function Layout() {
                 setRightWidth(value)
               }}
             />
-            <aside aria-label="Propiedades" style={{ width: rightShown }} className="min-w-0 shrink-0 bg-bg1">
+            <aside aria-label="Propiedades" style={{ width: rightShown }} className="properties-pane min-w-0 shrink-0 overflow-y-auto bg-bg1">
               <Properties />
             </aside>
           </>
@@ -372,8 +373,8 @@ export function Layout() {
           label="Altura de la línea de tiempo"
           orientation="horizontal"
           value={timeline}
-          min={TIMELINE.min}
-          max={TIMELINE.max}
+          min={limits.min}
+          max={limits.max}
           step={2}
           valueText={`${Math.round(timeline)} % de la altura`}
           fromDrag={(start, delta) => start - (delta / Math.max(1, viewport.height)) * 100}
@@ -387,7 +388,7 @@ export function Layout() {
         id="timeline"
         aria-label="Línea de tiempo"
         tabIndex={-1}
-        style={{ height: `${timeline}vh`, minHeight: 160 }}
+        style={{ height: `${timeline}vh` }}
         className="shrink-0 bg-bg1"
       >
         <Timeline />

@@ -15,6 +15,10 @@ const { auditC } = require('./smoke-audit-c.cjs')
 const { withSmokeProfile, smokePort } = require('./smoke-profile.cjs')
 const { auditA } = require('./smoke-audit-a.cjs')
 const { auditB } = require('./smoke-audit-b.cjs')
+const { editing } = require('./smoke-editing.cjs')
+const { transcriptEditing } = require('./smoke-transcript-editing.cjs')
+const { motion } = require('./smoke-motion.cjs')
+const { agentEditing } = require('./smoke-agent-editing.cjs')
 
 async function smoke(profile) {
   const port = await smokePort()
@@ -177,6 +181,10 @@ async function smoke(profile) {
     result.reelImport = await testReelImport({ app, page, profile, api, sample })
     result.auditC = await auditC({ page, api, app })
     result.auditB = await auditB({ app, page, api, profile })
+    result.editing = await editing({ app, page, api, profile })
+    result.transcriptEditing = await transcriptEditing({ app, page, api, profile })
+    result.motion = await motion({ app, page, api, profile })
+    result.agentEditing = await agentEditing({ app, page, api, profile })
     assert.deepEqual(errors, [])
     await fs.writeFile(path.join(profile, 'results.json'), JSON.stringify(result, null, 2))
     console.log(JSON.stringify(result, null, 2))
@@ -238,7 +246,9 @@ async function testAgentErrors(api, profile, port) {
   check(await api('/export', { path: path.join(profile, 'invalid-export.mp4'), settings: { crf: 52 } }, 400),
     'invalid_request', 'export.settings.crf', 'a finite number in the range [0, 51]', 52)
   check(await api('/transcribe', { clipId: 'missing' }, 400), 'invalid_request',
-    'transcribe.clipId', 'a clip ID on the main video track in the active sequence', 'missing')
+    'transcribe.clipId', 'a video or audio clip ID in the active sequence', 'missing')
+  check(await api('/transcribe', { sourceTrackId: 'missing' }, 400), 'invalid_request',
+    'transcribe.sourceTrackId', 'a video or audio track in the current project', 'missing')
 
   const conflict = await api('/command', { op: 'setPlayhead', t: 0, expectedRevision: 'outdated' }, 409)
   check(conflict, 'revision_conflict', '/command.expectedRevision', `the current document revision (${revision})`, 'outdated')
