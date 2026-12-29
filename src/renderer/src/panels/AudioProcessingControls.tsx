@@ -1,3 +1,4 @@
+import { PointBar } from './PointBar'
 import { useId } from 'react'
 import type {
   AudioClip,
@@ -12,7 +13,7 @@ import { useEditorStore } from '@renderer/store/editor-store'
 import { Button } from '@renderer/ui'
 import { IconConSonido, IconFotogramaClave, IconQuitar } from '@renderer/ui/icons'
 import { PreviewNote } from './PreviewNote'
-import { Check, Section, Slider } from './properties-kit'
+import { Check, Section, Slider, NumberField } from './properties-kit'
 
 const DEFAULT_EQ: AudioEqualizer = { low: 0, mid: 0, high: 0 }
 const DEFAULT_COMPRESSOR: AudioCompressor = {
@@ -52,6 +53,10 @@ export function VolumeControl({ clip, locked }: { clip: SoundClip; locked: boole
   const updateCoalesced = useEditorStore((state) => state.updateClipCoalesced)
   const update = useEditorStore((state) => state.updateClip)
   const { localTime, automated, volume } = useVolume(clip)
+  const fps = useEditorStore((s) => s.doc.canvas.fps)
+  const points = clip.volumeKeyframes ?? []
+  const here = points.find((p) => Math.abs(p.t - localTime) < 0.5 / fps)
+  const at = here?.t ?? localTime
   const note = useId()
   const setVolume = (value: number): void => {
     if (automated) {
@@ -88,6 +93,10 @@ export function VolumePoints({ clip, locked }: { clip: SoundClip; locked: boolea
   const update = useEditorStore((state) => state.updateClip)
   const setPlayhead = useEditorStore((state) => state.setPlayhead)
   const { localTime, automated, volume } = useVolume(clip)
+  const fps = useEditorStore((s) => s.doc.canvas.fps)
+  const points = clip.volumeKeyframes ?? []
+  const here = points.find((p) => Math.abs(p.t - localTime) < 0.5 / fps)
+  const at = here?.t ?? localTime
   return (
     <Section
       title={`Puntos de volumen${automated ? ` (${clip.volumeKeyframes!.length})` : ''}`}
@@ -107,6 +116,42 @@ export function VolumePoints({ clip, locked }: { clip: SoundClip; locked: boolea
       >
         Añadir punto en el cabezal
       </Button>
+      {automated && (
+        <>
+          <PointBar
+            points={points}
+            start={clip.start}
+            duration={clipTimelineDuration(clip)}
+            locked={locked}
+            move={(i, t) => update(clip.id, { volumeKeyframes: points.map((p, j) => (i === j ? { ...p, t } : p)) })}
+          />
+          <NumberField
+            label="Volumen del punto"
+            unit="%"
+            min={0}
+            max={1000}
+            step={1}
+            disabled={locked}
+            value={Number(((here?.value ?? volume) * 100).toFixed(2))}
+            onChange={(n) =>
+              useEditorStore.getState().updateClipCoalesced(
+                clip.id,
+                { volumeKeyframes: upsertScalarKeyframe(points, { t: at, value: n / 100 }) },
+                'volumePoint.' + at
+              )
+            }
+          />
+          {here && (
+            <Button
+              size="sm"
+              disabled={locked}
+              onClick={() => update(clip.id, { volumeKeyframes: points.length > 1 ? points.filter((p) => p !== here) : undefined })}
+            >
+              Quitar este punto
+            </Button>
+          )}
+        </>
+      )}
       {automated && (
         <ul className="flex flex-wrap gap-1" aria-label="Puntos de volumen">
           {clip.volumeKeyframes!.map((point) => (

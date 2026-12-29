@@ -43,10 +43,14 @@ export function regionAt(region: CensorshipRegion, t: number): CensorshipRegion 
   }
 }
 
-export function textOffsetAt(path: readonly TextMotionPoint[] | undefined, t: number) {
+export function textOffsetAt(path: readonly TextMotionPoint[] | undefined, t: number): Omit<TextMotionPoint, 't'> {
   if (!path?.length) return { dx: 0, dy: 0 }
   const [a, b, v] = span(path, t)
-  return { dx: lerp(a.dx, b.dx, v), dy: lerp(a.dy, b.dy, v) }
+  return {
+    dx: lerp(a.dx, b.dx, v),
+    dy: lerp(a.dy, b.dy, v),
+    ...(a.rotation != null || b.rotation != null ? { rotation: lerp(a.rotation ?? 0, b.rotation ?? 0, v) } : {})
+  }
 }
 
 export function putPoint<T extends { t: number }>(points: readonly T[], point: T, tolerance: number): T[] {

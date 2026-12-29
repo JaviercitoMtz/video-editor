@@ -1,3 +1,4 @@
+import { EdgeControls } from './EdgeControls'
 import { memo, useLayoutEffect, useRef } from 'react'
 import type { AnyClip, TrackKind } from '@shared/types/document'
 import { isCaption } from '@shared/subtitles/files'
@@ -313,7 +314,7 @@ export const ClipView = memo(function ClipView({
       aria-label={accessibleLabel}
       onPointerDownCapture={(event) => {
         pointerFocus.current = true
-        onBladePointerDown(event)
+        if (!(event.target as Element).closest('[data-edge-fx]')) onBladePointerDown(event)
       }}
       onPointerDown={begin('move')}
       onPointerMove={onMove}
@@ -349,6 +350,7 @@ export const ClipView = memo(function ClipView({
       data-move-blocked={moveBlocked || undefined}
       data-review={isCurrent ? 'current' : dimmed ? 'dimmed' : pendingReview ? 'pending' : undefined}
     >
+      <EdgeControls kind={kind} clip={clip} width={width} locked={locked} />
       {kind === 'audio' && asset?.path && 'outPoint' in clip && asset.duration > 0 && !dimmed && (
         <Waveform
           path={asset.path}

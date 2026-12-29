@@ -1,3 +1,4 @@
+import { EDGE_EFFECTS, applyToClip } from '../timeline/EdgeControls'
 import { useEffect, useId, useMemo, useState } from 'react'
 import type { ClipEffect, EffectType } from '@shared/types/document'
 import { EFFECTS } from '@shared/document/effects'
@@ -149,7 +150,8 @@ export function EffectsPanel() {
   const favoriteEffects = EFFECTS.filter((effect) => favorites.includes(effect.type) && effectMatches(effect.type, query))
   const visiblePresets = presets.filter((preset) => effectMatches(preset.effect.type, query, preset.name))
   const censorship = CENSORSHIP_ITEMS.filter((item) => censorshipMatches(item, query))
-  const resultCount = groups.reduce((count, group) => count + group.effects.length, 0) + visiblePresets.length + censorship.length
+  const edges = EDGE_EFFECTS.filter(([, label]) => label.toLowerCase().includes(query.toLowerCase().trim()))
+  const resultCount = edges.length + groups.reduce((count, group) => count + group.effects.length, 0) + visiblePresets.length + censorship.length
 
   const onAdd = (effect: ClipEffect, name: string, effectDuration = seconds_): void => {
     addEffect(JSON.parse(JSON.stringify(effect)) as ClipEffect, playhead, effectDuration)
@@ -189,8 +191,50 @@ export function EffectsPanel() {
           />
         </div>
         <p className="text-label text-tx3">
-          Haz clic para insertarlo en el cabezal o arrástralo al tramo que quieras. Solo Fundido a negro afecta también a los textos.
+          Arrastra al clip para aplicarlo ahí. Para efectos de programa usa un espacio libre.
         </p>
+
+        {edges.length > 0 && (
+          <PanelSection title="Transiciones de clip">
+            <div className="grid grid-cols-2 gap-2">
+              {edges.map(([edge, label]) => {
+                const payload = { edge, duration: seconds_ }
+                return (
+                  <button
+                    key={edge}
+                    type="button"
+                    draggable
+                    data-edge-preset={edge}
+                    className="cursor-grab rounded-md border border-line2 bg-bg2 p-2 text-left text-label font-semibold text-tx1 hover:border-acc"
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData(EFFECT_DRAG_MIME, JSON.stringify(payload))
+                      e.dataTransfer.effectAllowed = 'copy'
+                    }}
+                    onClick={() => {
+                      const id = useEditorStore.getState().selectedClipId
+                      const message = applyToClip(id ?? '', payload)
+                      useEditorStore.setState({ timelineEditError: message || null })
+                      setAnnouncement(message || 'Transición aplicada')
+                    }}
+                  >
+                    <span className="mb-1 flex h-4 rounded-sm bg-violet-950">
+                      {!edge.endsWith('out') && (
+                        <span className="w-2/5 bg-violet-400" style={{ clipPath: 'polygon(0 100%,100% 0,100% 100%)' }} />
+                      )}
+                      {!edge.endsWith('in') && (
+                        <span className="ml-auto w-2/5 bg-violet-400" style={{ clipPath: 'polygon(0 0,100% 100%,0 100%)' }} />
+                      )}
+                    </span>
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
+            <p className="mt-2 text-label text-tx3">
+              Arrastra los extremos morados para cambiar la duración. Doble clic para quitar.
+            </p>
+          </PanelSection>
+        )}
 
         {resultCount === 0 && (
           <EmptyState action={<Button size="sm" variant="ghost" onClick={() => setQuery('')}>Borrar la búsqueda</Button>}>

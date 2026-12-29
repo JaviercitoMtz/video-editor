@@ -1,6 +1,14 @@
 import { describe, it, expect } from 'vitest'
-import { compileExport } from './compile'
+import { execFileSync } from 'child_process'
+import { promises as fs } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { ffmpegBin } from './bin-paths'
+import { probe } from '../services/media'
+import { compileExport, compileExportPlan } from './compile'
 import { SOURCE_AUDIO_CLOCK } from './audio-clock'
+import { sampleClipProps } from '@shared/document/keyframes'
+import { popScale } from '@shared/document/clip-pop'
 import {
   createProject,
   addAsset,
@@ -24,6 +32,112 @@ function docWithVideo(n = 1): ProjectDocument {
   }
   return doc
 }
+
+describe('rendered clip effects', () => {
+  const width = 96, height = 64
+
+  async function renderGray(fps: number, color: string, clips: VideoClip[]) {
+    const dir = await fs.mkdtemp(join(tmpdir(), 'export-clip-effects-'))
+    try {
+      const outPath = join(dir, 'effects.mp4')
+      const doc = createProject({ name: 'Effects', width, height, fps })
+      doc.assets = [{ id: 'solid', type: 'color', color, duration: 0 }]
+      doc.tracks = [{ id: 'video', kind: 'video', clips }]
+      const ff = (...args: string[]) => execFileSync(ffmpegBin!, ['-v', 'error', '-xerror', ...args], { windowsHide: true })
+      ff(...compileExport(doc, { outPath, crf: 0 }))
+      const pixels = ff('-i', outPath, '-an', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1')
+      expect(pixels).toHaveLength(clips.length * fps * width * height)
+      return (frame: number) => pixels.subarray(frame * width * height, (frame + 1) * width * height)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  it('renders the flash on both consecutive clips with independent decay', async () => {
+    const frame = await renderGray(30, '#404040', [0, 1].map(start => ({
+      id: 'flash' + start, assetId: 'solid', start, inPoint: 0, outPoint: 1, imageEffect: { type: 'flash' }
+    })))
+    for (const start of [0, 30]) {
+      expect(frame(start)[0]).toBeGreaterThan(85)
+      expect(frame(start)[0]).toBe(frame(0)[0])
+      expect(frame(start + 15)[0]).toBeLessThan(70)
+    }
+  })
+
+  it.each([24, 30, 60])('closes the base pop on its last frame at %i fps', async fps => {
+    const clip: VideoClip = {
+      id: 'pop', assetId: 'solid', start: 0, inPoint: 0, outPoint: 1,
+      transitionOut: { type: 'pop', duration: 0.3 }
+    }
+    const frame = await renderGray(fps, '#ffffff', [clip])
+    for (const index of [fps - 2, fps - 1]) {
+      const row = frame(index).subarray(width * height / 2, width * (height / 2 + 1))
+      const expected = popScale(clip, index / fps, 1, fps) * width
+      expect(Math.abs(row.filter(v => v > 128).length - expected)).toBeLessThanOrEqual(2)
+    }
+    expect(frame(fps - 1).every(value => value < 3)).toBe(true)
+  })
+})
+
+describe('HDR to SDR export', () => {
+  it('keeps the entire SDR command unchanged, even with wide-gamut primaries', () => {
+    const doc = docWithVideo()
+    const opts = { outPath: 'out.mp4' }
+    const original = compileExport(doc, opts)
+    expect(getFilterComplex(original)).not.toMatch(/zscale|tonemap/)
+    expect(original).not.toContain('-color_trc')
+    for (const colorTransfer of ['bt709', 'bt2020-10', undefined]) {
+      const assets = doc.assets.map(a => ({ ...a, colorTransfer, colorPrimaries: 'bt2020' }))
+      expect(compileExport({ ...doc, assets }, opts)).toEqual(original)
+    }
+  })
+
+  it('converts only the visible HDR layer before color adjustments, scale and overlay', () => {
+    let doc = addTrack(docWithVideo(), 'video')
+    doc = addAsset(doc, { id: 'hdr', type: 'video', path: 'C:/hdr.mp4', duration: 2, colorTransfer: 'smpte2084' })
+    const layer = doc.tracks.filter(t => t.kind === 'video')[1]
+    doc = addClipToTrack(doc, layer.id, {
+      id: 'top', assetId: 'hdr', start: 0, inPoint: 0, outPoint: 2, adjust: { brightness: 0.1 }
+    })
+    const opts = { outPath: 'out.mp4' }
+    const graph = getFilterComplex(compileExport(doc, opts))
+    expect(graph.match(/tonemap=tonemap/g)).toHaveLength(1)
+    expect(graph).toContain('setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc')
+    expect(graph).toMatch(/zscale=t=linear[^;]+tonemap=hable[^;]+zscale=t=bt709:m=bt709:r=tv[^;]+eq=brightness=0\.1[^;]+scale=.*overlay=/)
+    const hidden = compileExport(updateTrackState(doc, layer.id, { hidden: true }), opts)
+    expect(hidden).toEqual(compileExport(docWithVideo(), opts))
+  })
+
+  for (const colorTransfer of ['smpte2084', 'arib-std-b67']) {
+    it(`exports ${colorTransfer} as decodable BT.709 with distinct highlights`, async ({ onTestFinished }) => {
+      const dir = await fs.mkdtemp(join(tmpdir(), 'export-hdr-'))
+      onTestFinished(() => fs.rm(dir, { recursive: true, force: true }))
+      const input = join(dir, 'hdr.mp4')
+      const outPath = join(dir, 'sdr.mp4')
+      const ff = (...args: string[]) => execFileSync(ffmpegBin!, ['-v', 'error', '-xerror', ...args], { windowsHide: true })
+      // Eight neutral 10-bit steps from reference black (64) to peak white (940).
+      ff('-f', 'lavfi', '-i', "nullsrc=s=128x64:r=4:d=1,format=yuv420p10le,geq=lum='64+876*floor(X/16)/7':cb=512:cr=512",
+        '-c:v', 'libx264', '-crf', '0', '-color_trc', colorTransfer, '-color_primaries', 'bt2020', '-colorspace', 'bt2020nc', input)
+      const asset = await probe(input)
+      let doc = addAsset(createProject({ name: 'hdr', width: 128, height: 64, fps: 4 }), asset)
+      doc = addClipToTrack(doc, doc.tracks.find(t => t.kind === 'video')!.id, {
+        id: 'test', assetId: asset.id, start: 0, inPoint: 0, outPoint: 1
+      })
+      const args = compileExport(doc, { outPath, crf: 0 })
+      expect(getFilterComplex(args)).toContain('tonemap=tonemap=hable')
+      ff(...args)
+      expect(await probe(outPath)).toMatchObject({ colorTransfer: 'bt709', colorSpace: 'bt709', colorPrimaries: 'bt709' })
+      const frames = ff('-i', outPath, '-an', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1')
+      expect(frames).toHaveLength(4 * 128 * 64 * 3 / 2)
+      const y = Array.from({ length: 8 }, (_, i) => frames[32 * 128 + i * 16 + 8])
+      expect(Math.abs(y[0] - 16)).toBeLessThanOrEqual(2)
+      expect(Math.abs(y[7] - 235)).toBeLessThanOrEqual(2)
+      for (let i = 1; i < y.length; i++) expect(y[i] - y[i - 1]).toBeGreaterThan(4)
+      // A mere retag leaves the penultimate step at 204 for both curves.
+      expect(Math.abs(y[6] - (colorTransfer === 'smpte2084' ? 227 : 208))).toBeLessThanOrEqual(2)
+    }, 20000)
+  }
+})
 
 describe('export compiler', () => {
   it('rejects a zero-scale transform with the clip id', () => {
@@ -358,6 +472,57 @@ describe('export compiler', () => {
     expect(fc).toContain('color=c=black') // keyframed base clip composites over black
   })
 
+  it('keeps the legacy linear filtergraph and eases all five animated properties', () => {
+    const frames = [
+      { t: 0, x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 },
+      { t: 2, x: 100, y: -50, scale: 2, rotation: 90, opacity: 0 }
+    ]
+    const graph = (keyframes: VideoClip['keyframes']) => getFilterComplex(
+      compileExport(updateClip(docWithVideo(), 'c0', { keyframes }), { outPath: 'o.mp4' })
+    )
+    const legacy = graph(frames)
+    expect(legacy).toContain('(0+100*(t-0)/2)')
+    expect(legacy).toContain('(1+-1*(T-0)/2)')
+    expect(graph(frames.map(k => ({ ...k, ease: 'linear' })))).toBe(legacy)
+    const eased = graph([{ ...frames[0], ease: 'ease-in' }, frames[1]])
+    // x, y, rotation and both scale dimensions use t, opacity uses T.
+    expect(eased.split('((t-0)/2)*((t-0)/2)').length - 1).toBe(5)
+    expect(eased).toContain('((T-0)/2)*((T-0)/2)')
+  })
+
+  it('renders eased position and scale at quarter and midpoint frames in a real MP4', async ({ onTestFinished }) => {
+    const dir = await fs.mkdtemp(join(tmpdir(), 'export-keyframes-'))
+    onTestFinished(() => fs.rm(dir, { recursive: true, force: true }))
+    const outPath = join(dir, 'curves.mp4')
+    const width = 256, height = 128, fps = 4
+    const doc = createProject({ name: 'Curves', width, height, fps })
+    doc.assets = [{ id: 'white', name: 'White', type: 'color', color: '#ffffff', duration: 0 }]
+    const left = { x: -32, y: 0, scale: 0.25, rotation: 0, opacity: 1 }
+    const right = { ...left, x: 32, scale: 0.75 }
+    const clip: VideoClip = {
+      id: 'box', assetId: 'white', start: 0, inPoint: 0, outPoint: 4,
+      keyframes: [
+        { ...left, t: 0 }, { ...right, t: 1, ease: 'ease-in' },
+        { ...left, t: 2, ease: 'ease-out' }, { ...right, t: 3, ease: 'ease-in-out' },
+        { ...left, t: 4 }
+      ]
+    }
+    doc.tracks = [{ id: 'video', kind: 'video', clips: [clip] }]
+    const ff = (...args: string[]) => execFileSync(ffmpegBin!, ['-v', 'error', '-xerror', ...args], { windowsHide: true })
+    ff(...compileExport(doc, { outPath, crf: 0 }))
+    const pixels = ff('-i', outPath, '-an', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1')
+    expect(pixels).toHaveLength(4 * fps * width * height)
+    for (let i = 0; i < 4 * fps; i++) {
+      const offset = (i * height + height / 2) * width
+      const row = pixels.subarray(offset, offset + width).map(v => v > 128 ? 1 : 0)
+      const start = row.indexOf(1)
+      const end = row.lastIndexOf(1) + 1
+      const props = sampleClipProps(clip, i / fps)
+      expect(end - start, `width at frame ${i}`).toBe(width * props.scale)
+      expect((start + end - width) / 2, `x at frame ${i}`).toBe(props.x)
+    }
+  }, 20000)
+
   it('compiles keyframed scale into a per-frame scale expression', () => {
     let doc = docWithVideo(1)
     doc = {
@@ -493,6 +658,33 @@ describe('export compiler', () => {
     const args = compileExport(docWithVideo(1), { outPath: 'o.mp4' })
     expect(args[args.indexOf('-crf') + 1]).toBe('23')
     expect(args[args.indexOf('-preset') + 1]).toBe('veryfast')
+  })
+
+  it('leaves the export untouched when leveling is off and measures only the mixed audio when on', () => {
+    const base = docWithVideo(2)
+    const doc = addClipToTrack(base, base.tracks.find(t => t.kind === 'audio')!.id, {
+      id: 'bed', assetId: 'a1', start: 1, inPoint: 0, outPoint: 2, fadeIn: 0.25
+    })
+    const options = { outPath: 'o.mp4', masterLimiter: true }
+    expect(compileExport(doc, { ...options, programLoudness: false })).toEqual(compileExport(doc, options))
+    const first = compileExportPlan(doc, { ...options, programLoudness: true }).measurement!
+    expect(first.filterGraph).toContain('asplit=3')
+    expect(first.filterGraph).toContain('afade=t=in')
+    expect(first.filterGraph).toContain('amix=inputs=2')
+    expect(first.filterGraph).toContain('[aout]loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json')
+    expect(first.filterGraph).not.toMatch(/:v\]|scale=|alimiter=/)
+    expect(first.argsAfterGraph).toEqual(['-map', '[measured]', '-vn', '-f', 'null', '-'])
+    const second = compileExportPlan(doc, { ...options, programLoudness: {
+      targetI: -16, targetTp: -2, targetLra: 9,
+      measured: { input_i: -33, input_lra: 4, input_tp: -25, input_thresh: -43, target_offset: 0.3 }
+    } })
+    expect(second.measurement).toBeUndefined()
+    expect(second.filterGraph).toContain(
+      '[aout]loudnorm=I=-16:TP=-2:LRA=9:measured_I=-33:measured_LRA=4:measured_TP=-25:measured_thresh=-43:offset=0.3:linear=true,aresample=44100[aleveled];[aleveled]alimiter='
+    )
+    const source = docWithVideo()
+    const muted = updateTrackState(source, source.tracks[0].id, { muted: true })
+    expect(compileExport(muted, { ...options, programLoudness: true })).toEqual(compileExport(muted, options))
   })
 
   it('adds a safe master limiter only when explicitly requested', () => {
@@ -795,5 +987,16 @@ describe('export compiler', () => {
     const args = compileExport(doc, { outPath: 'o.mp4' })
     expect(args.filter((arg) => arg === '-i')).toHaveLength(1)
     expect(getFilterComplex(args)).toContain('[vc][ov0]overlay=')
+  })
+
+  it('ignores zero-duration pop transitions so the closing frame is not dropped', () => {
+    let doc = docWithVideo(1)
+    doc = updateClip(doc, 'c0', {
+      outPoint: 1,
+      transitionIn: { type: 'pop', duration: 0 },
+      transitionOut: { type: 'pop', duration: 0 }
+    })
+    const fc = getFilterComplex(compileExport(doc, { outPath: 'o.mp4' }))
+    expect(fc).not.toContain("enable='between(n,")
   })
 })

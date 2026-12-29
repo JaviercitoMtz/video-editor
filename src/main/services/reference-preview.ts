@@ -52,6 +52,7 @@ export class ReferencePreview {
   private async render(doc: ProjectDocument, request: ReferenceRequest, progress: ProgressFn, controller: AbortController): Promise<ReferenceResult> {
     const { signal } = controller
     const { quality, fps, ...choices } = referenceChoices(request.choices)
+    const targetI = request.programLoudness?.targetI
     const dir = await fs.mkdtemp(join(tmpdir(), 'video-editor-test-mp4-'))
     const file = join(dir, 'prueba.mp4')
     let problem: string | undefined
@@ -72,7 +73,10 @@ export class ReferencePreview {
     }, 500)
     try {
       if (signal.aborted) return { canceled: true }
-      await runExport(doc, file, progress, signal, { ...choices, ...EXPORT_QUALITY[quality], fps: fps || undefined }, request.range)
+      await runExport(doc, file, progress, signal, {
+        ...choices, ...EXPORT_QUALITY[quality], fps: fps || undefined,
+        ...(targetI === -14 || targetI === -16 ? { programLoudness: { targetI } } : {})
+      }, request.range)
       const { size } = await fs.stat(file)
       if (size > MAX_BYTES) return { error: oversize }
       if (size === 0) throw new Error('Empty preview')

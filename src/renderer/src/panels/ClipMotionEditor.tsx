@@ -1,6 +1,6 @@
 import { useId, useState } from 'react'
 import type { ClipEffect, EffectType, VideoClip } from '@shared/types/document'
-import { DEFAULT_FREQ, EFFECTS, sampleEffectIntensity } from '@shared/document/effects'
+import { defaultEffectIntensity, EFFECT_LABELS, DEFAULT_FREQ, EFFECTS, sampleEffectIntensity } from '@shared/document/effects'
 import { upsertScalarKeyframe } from '@shared/document/audio'
 import { clipTimelineDuration } from '@shared/document/ops'
 import { useEditorStore } from '@renderer/store/editor-store'
@@ -17,6 +17,7 @@ export function ClipMotionEditor({ clip, locked }: { clip: VideoClip; locked: bo
   const setPlayhead = useEditorStore(s => s.setPlayhead)
   const update = useEditorStore(s => s.updateClip)
   const updateCoalesced = useEditorStore(s => s.updateClipCoalesced)
+  const image = clip.imageEffect
   const effect = clip.effect
   const note = useId()
   const [status, setStatus] = useState('')
@@ -41,6 +42,22 @@ export function ClipMotionEditor({ clip, locked }: { clip: VideoClip; locked: bo
   return (
     <>
       <Section title="Movimiento del clip" icon={IconMovimiento}>
+        {image && (
+          <div className="space-y-2">
+            <NumberField
+              label={`${EFFECT_LABELS[image.type]} (%)`}
+              disabled={locked}
+              value={Math.round((image.intensity ?? defaultEffectIntensity(image.type)) * 100)}
+              step={1}
+              min={0}
+              max={100}
+              onChange={(value) => updateCoalesced(clip.id, { imageEffect: { ...image, intensity: value / 100 } }, 'imageEffect.intensity')}
+            />
+            <Button size="sm" disabled={locked} onClick={() => update(clip.id, { imageEffect: undefined })}>
+              Quitar efecto de imagen
+            </Button>
+          </div>
+        )}
         <fieldset disabled={locked} className="space-y-2.5">
           <Field label="Efecto de movimiento" help={effect ? undefined : 'Dura todo el clip. Para un tramo, usa un efecto de la línea de tiempo.'}>
             {(props) => (

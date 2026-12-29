@@ -1,5 +1,7 @@
 import { pcmLevels } from './pcm-levels'
 import { describe, it, expect } from 'vitest'
+import { execFileSync } from 'child_process'
+import { ffmpegBin } from '../ffmpeg/bin-paths'
 import { existsSync, promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
@@ -17,7 +19,26 @@ describe('media probe', () => {
     expect(asset.width).toBeGreaterThan(0)
     expect(asset.height).toBeGreaterThan(0)
     expect(asset.hasAudio).toBe(true)
+    expect(asset.colorTransfer).toBeUndefined()
+    expect(asset.colorPrimaries).toBeUndefined()
+    expect(asset.colorSpace).toBeUndefined()
   }, 20000)
+
+  for (const colorTransfer of ['smpte2084', 'arib-std-b67']) {
+    it(`reads ${colorTransfer} and BT.2020 tags from a 10-bit MP4`, async ({ onTestFinished }) => {
+      const dir = await fs.mkdtemp(join(tmpdir(), 'probe-hdr-'))
+      onTestFinished(() => fs.rm(dir, { recursive: true, force: true }))
+      const path = join(dir, 'hdr.mp4')
+      execFileSync(ffmpegBin!, [
+        '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=128x64,format=yuv420p10le',
+        '-frames:v', '1', '-c:v', 'libx264', '-color_trc', colorTransfer,
+        '-color_primaries', 'bt2020', '-colorspace', 'bt2020nc', path
+      ], { windowsHide: true })
+      expect(await probe(path)).toMatchObject({
+        type: 'video', colorTransfer, colorPrimaries: 'bt2020', colorSpace: 'bt2020nc'
+      })
+    }, 20000)
+  }
 })
 
 describe('detectSilences', () => {
@@ -45,6 +66,27 @@ describe('detectSilences', () => {
 })
 
 describe('waveform', () => {
+  it('uses ten peaks per decoded second for longer audio and honors explicit counts', async ({ onTestFinished }) => {
+    const dir = await fs.mkdtemp(join(tmpdir(), 'waveform-test-'))
+    onTestFinished(() => fs.rm(dir, { recursive: true, force: true }))
+    const path = join(dir, 'tone.wav')
+    await new Promise<void>((resolve, reject) => {
+      ffmpeg()
+        .input('sine=frequency=440:duration=60:sample_rate=8000')
+        .inputFormat('lavfi')
+        .audioFilters("volume=enable='between(t,29,31)':volume=0")
+        .save(path)
+        .on('end', () => resolve())
+        .on('error', reject)
+    })
+    const peaks = await waveform(path)
+    expect(peaks).toHaveLength(600)
+    expect(peaks[280]).toBeGreaterThan(0)
+    expect(peaks[300]).toBe(0)
+    expect(peaks[320]).toBeGreaterThan(0)
+    expect(await waveform(path, 38)).toHaveLength(38)
+  }, 20000)
+
   it('preserves peaks and RMS across PCM read boundaries and observes cancellation', async () => {
     const dir = await fs.mkdtemp(join(tmpdir(), 'pcm-test-'))
     try {

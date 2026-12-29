@@ -1,8 +1,8 @@
 // Keyframe sampling + ffmpeg expression generation, shared by the preview
 // compositor (samples per painted frame) and the export compiler (bakes the
-// same piecewise-linear curves into filter expressions).
+// same piecewise curves into filter expressions).
 
-import type { Keyframe, VideoClip } from '../types/document'
+import type { Keyframe, KeyframeEase, VideoClip } from '../types/document'
 
 export interface SampledProps {
   x: number
@@ -32,7 +32,7 @@ export function sampleClipProps(clip: VideoClip, t: number): SampledProps {
   while (i < kfs.length - 1 && kfs[i + 1].t <= t) i++
   const a = kfs[i]
   const b = kfs[i + 1]
-  const u = (t - a.t) / (b.t - a.t)
+  const u = easedProgress((t - a.t) / (b.t - a.t), a.ease)
   return {
     x: lerp(a.x, b.x, u),
     y: lerp(a.y, b.y, u),
@@ -40,6 +40,23 @@ export function sampleClipProps(clip: VideoClip, t: number): SampledProps {
     rotation: lerp(a.rotation, b.rotation, u),
     opacity: lerp(a.opacity, b.opacity, u)
   }
+}
+
+function easedProgress(u: number, ease: KeyframeEase = 'linear'): number {
+  switch (ease) {
+    case 'ease-in': return u * u
+    case 'ease-out': return u * (2 - u)
+    case 'ease-in-out': return u * u * (3 - 2 * u)
+    default: return u
+  }
+}
+
+// upsertKeyframe replaces a whole snapshot within half a frame. Keep its
+// outgoing curve on edits, but never copy it onto a newly inserted point.
+export function keyframeAtPlayhead(clip: VideoClip, t: number, fps: number): Keyframe {
+  const ease = clip.keyframes?.find(k => Math.abs(k.t - t) < 0.5 / fps)?.ease
+  const frame = { t, ...sampleClipProps(clip, t) }
+  return ease ? { ...frame, ease } : frame
 }
 
 function lerp(a: number, b: number, u: number): number {
@@ -52,15 +69,13 @@ function strip(k: Keyframe): SampledProps {
 
 const fmt = (n: number): string => String(Number(n.toFixed(6)))
 
-// Piecewise-linear ffmpeg expression over absolute-time points, matching
-// sampleClipProps: hold before the first point and after the last,
-// interpolate linearly in between. `varName` is 't' for most filters and 'T'
-// for geq.
-export function piecewiseExpr(points: Array<{ t: number; v: number }>, varName = 't'): string {
+// Absolute-time FFmpeg expression matching sampleClipProps. Most filters use
+// 't' for time, while geq uses 'T'.
+export function piecewiseExpr(points: Array<{ t: number; v: number; ease?: KeyframeEase }>, varName = 't'): string {
   if (points.length === 0) return '0'
   if (points.length === 1) return fmt(points[0].v)
   // FFmpeg rejects deeply nested expressions. A tracked subject can have
-  // hundreds of points, so compile a binary decision tree of linear segments.
+  // hundreds of points, so compile a binary decision tree of segments.
   const segment = (lo: number, hi: number): string => {
     if (lo !== hi) {
       const mid = Math.ceil((lo + hi) / 2)
@@ -69,7 +84,15 @@ export function piecewiseExpr(points: Array<{ t: number; v: number }>, varName =
     const a = points[lo]
     const b = points[lo + 1]
     if (!b || a.v === b.v || b.t - a.t < 0.000001) return fmt(a.v)
-    return `(${fmt(a.v)}+${fmt(b.v - a.v)}*(${varName}-${fmt(a.t)})/${fmt(b.t - a.t)})`
+    const u = `((${varName}-${a.t})/${b.t - a.t})`
+    let progress: string
+    switch (a.ease) {
+      case 'ease-in': progress = `${u}*${u}`; break
+      case 'ease-out': progress = `${u}*(2-${u})`; break
+      case 'ease-in-out': progress = `${u}*${u}*(3-2*${u})`; break
+      default: return `(${fmt(a.v)}+${fmt(b.v - a.v)}*(${varName}-${fmt(a.t)})/${fmt(b.t - a.t)})`
+    }
+    return `(${a.v}+${b.v - a.v}*(${progress}))`
   }
   const expr = segment(0, points.length - 1)
   return `if(lt(${varName},${fmt(points[0].t)}),${fmt(points[0].v)},${expr})`

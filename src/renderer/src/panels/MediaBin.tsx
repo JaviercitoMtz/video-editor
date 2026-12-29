@@ -109,7 +109,7 @@ interface MediaActions {
 }
 
 /** Import, automatic light copies and their state, shared by the panel header and the grid. */
-function useMediaActions(): MediaActions & { importMedia: () => Promise<void>; importError: string | null } {
+function useMediaActions(): MediaActions & { importMedia: (files?: File[]) => Promise<void>; importError: string | null } {
   const addAsset = useEditorStore((state) => state.addAsset)
   const updateAsset = useEditorStore((state) => state.updateAsset)
   const [importError, setImportError] = useState<string | null>(null)
@@ -136,10 +136,15 @@ function useMediaActions(): MediaActions & { importMedia: () => Promise<void>; i
     }
   }, [updateAsset])
 
-  const importMedia = async (): Promise<void> => {
+  const importMedia = async (files?: File[]): Promise<void> => {
     setImportError(null)
+    const { documentSession } = useEditorStore.getState()
     try {
-      const picked = await window.api.pickMedia()
+      const { assets: picked, warning } = files
+        ? await window.api.importDropped(files)
+        : { assets: await window.api.pickMedia(), warning: null }
+      if (useEditorStore.getState().documentSession !== documentSession) return
+      setImportError(warning)
       picked.forEach(addAsset)
       let auto = true
       try { auto = localStorage.getItem('editor.autoProxy') !== 'false' } catch { /* default: on */ }
@@ -185,7 +190,7 @@ export function MediaPanel({ source: request }: { source?: { id: string; nonce: 
         className="min-h-0 flex-1"
         listClassName="px-2"
         items={[
-          { id: 'proyecto', label: 'Proyecto', content: <MediaBin {...actions} onImport={() => void actions.importMedia()} /> },
+          { id: 'proyecto', label: 'Proyecto', content: <MediaBin {...actions} onImport={actions.importMedia} /> },
           { id: 'origen', label: 'Visor de origen', content: <SourceViewer sourceId={sourceId} visible={tab === 'origen'} /> }
         ]}
       />
@@ -338,7 +343,7 @@ function MediaCard({
 }
 
 /** Proyecto: search, type chips and a clean thumbnail grid. */
-export function MediaBin({ onImport, ...actions }: MediaActions & { onImport: () => void }) {
+export function MediaBin({ onImport, ...actions }: MediaActions & { onImport: (files?: File[]) => void }) {
   const assets = useEditorStore((state) => state.doc.assets)
   const helpId = useId()
   const [missingIds, setMissingIds] = useState<Set<string>>(() => new Set())
@@ -412,7 +417,19 @@ export function MediaBin({ onImport, ...actions }: MediaActions & { onImport: ()
   const filtered = sort !== 'name' || folder !== 'all'
 
   return (
-    <div className="flex flex-col gap-3 p-3.5">
+    <div
+      className="flex min-h-full flex-col gap-3 p-3.5"
+      onDragOver={(event) => {
+        if (!event.dataTransfer.types.includes('Files') || event.dataTransfer.types.includes(ASSET_DRAG_MIME)) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
+      }}
+      onDrop={(event) => {
+        if (!event.dataTransfer.files.length || event.dataTransfer.types.includes(ASSET_DRAG_MIME)) return
+        event.preventDefault()
+        onImport(Array.from(event.dataTransfer.files))
+      }}
+    >
       <div className="flex items-center gap-2">
         <div className="relative min-w-0 flex-1">
           <IconBuscar size={14} aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-tx3" />
@@ -434,8 +451,8 @@ export function MediaBin({ onImport, ...actions }: MediaActions & { onImport: ()
       </div>
 
       {assets.length === 0 ? (
-        <EmptyState icon={IconMedios} title="Empieza por tus archivos" action={<Button icon={IconAnadir} onClick={onImport}>Elegir archivos</Button>}>
-          Importa video, audio o imágenes. Los archivos se quedan en tu equipo.
+        <EmptyState icon={IconMedios} title="Empieza por tus archivos" action={<Button icon={IconAnadir} onClick={() => onImport()}>Elegir archivos</Button>}>
+          Arrastra videos, audios o imágenes aquí o a la línea de tiempo. Los archivos se quedan en tu equipo.
         </EmptyState>
       ) : visibleAssets.length === 0 ? (
         <EmptyState action={<Button size="sm" variant="ghost" onClick={() => { setQuery(''); setFilter('all'); setFolder('all') }}>Quitar filtros</Button>}>

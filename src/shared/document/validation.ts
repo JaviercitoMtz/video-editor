@@ -139,7 +139,7 @@ function pathIssue(value: unknown, field: string, isMask: boolean): Issue {
     const issue = range(point.t, name + '.t', 0) ??
       check((point.t as number) > previous, name + '.t', 'a time after the preceding keyframe', point.t) ??
       (isMask ? check(validBounds(point), name, 'a normalized rectangle inside the canvas', point)
-        : range(point.dx, name + '.dx', -1, 1) ?? range(point.dy, name + '.dy', -1, 1))
+        : range(point.dx, name + '.dx', -1, 1) ?? range(point.dy, name + '.dy', -1, 1) ?? optional(point.rotation, name + '.rotation', finite))
     if (issue) return issue
     previous = point.t as number
   }
@@ -195,8 +195,30 @@ function audioIssue(value: unknown, field: string): Issue {
       range(v.ratio, `${f}.ratio`, 1) ?? range(v.attackMs, `${f}.attackMs`, 0) ?? range(v.releaseMs, `${f}.releaseMs`, 0))
 }
 
-const transitionIssue: Check = (value, field) => !isRecord(value) ? validationIssue(field, 'an object', value) :
-  oneOf(value.type, `${field}.type`, ['fade', 'dissolve']) ?? range(value.duration, `${field}.duration`, 0)
+function transitionIssue(types: readonly string[]): Check {
+  return (value, field) => !isRecord(value) ? validationIssue(field, 'an object', value) :
+    oneOf(value.type, `${field}.type`, types) ?? range(value.duration, `${field}.duration`, 0)
+}
+
+const transitionInIssue = transitionIssue(['fade', 'dissolve', 'pop'])
+const transitionOutIssue = transitionIssue(['fade', 'pop'])
+
+// File reads only. Older editors stored outgoing dissolves but neither
+// compositor rendered them. Leave malformed transitions for strict validation.
+export function normalizeLegacyProjectDocument(raw: unknown): unknown {
+  if (!isRecord(raw) || projectVersionError(raw) || !Array.isArray(raw.tracks)) return raw
+  const tracks = raw.tracks.map(track => {
+    if (!isRecord(track) || (track.kind !== 'video' && track.kind !== 'audio') || !Array.isArray(track.clips)) return track
+    const clips = track.clips.map((clip: unknown) => {
+      if (!isRecord(clip) || !isRecord(clip.transitionOut) || clip.transitionOut.type !== 'dissolve') return clip
+      if (range(clip.transitionOut.duration, 'transitionOut.duration', 0)) return clip
+      const { transitionOut, ...rest } = clip
+      return rest
+    })
+    return { ...track, clips }
+  })
+  return { ...raw, tracks }
+}
 
 function documentScalarIssue(
   value: unknown,
@@ -261,6 +283,9 @@ const assetIssue: Check = (asset, field) => {
         check(item.duration === 0, `${field}.duration`, '0 for a solid color asset', item.duration) ??
         check(item.hasAudio === undefined || item.hasAudio === false, `${field}.hasAudio`, 'false or absent', item.hasAudio)
       : oneOf(item.type, `${field}.type`, ['video', 'audio', 'image'], true) ??
+        optional(item.colorTransfer, `${field}.colorTransfer`, string) ??
+        optional(item.colorPrimaries, `${field}.colorPrimaries`, string) ??
+        optional(item.colorSpace, `${field}.colorSpace`, string) ??
         mediaPath(item.path, `${field}.path`) ?? optional(item.proxyPath, `${field}.proxyPath`, mediaPath)) ??
     range(item.duration, `${field}.duration`, 0)
 }
@@ -291,13 +316,17 @@ function mediaClipIssue(value: Record<string, unknown>, field: string, kind: unk
     optional(value.audio, `${field}.audio`, audioIssue) ??
     optional(value.fadeIn, `${field}.fadeIn`, (v, f) => range(v, f, 0)) ??
     optional(value.fadeOut, `${field}.fadeOut`, (v, f) => range(v, f, 0)) ??
-    optional(value.transitionIn, `${field}.transitionIn`, transitionIssue) ??
-    optional(value.transitionOut, `${field}.transitionOut`, transitionIssue) ??
+    optional(value.imageEffect, `${field}.imageEffect`, (v, f) => effectIssue(v, f, true) ??
+      check(isRecord(v) && ['blur', 'flash', 'grayscale', 'sepia', 'invert', 'glitch'].includes(String(v.type)) && !v.region, f, 'clip image effect', v)) ??
+    optional(value.transitionIn, `${field}.transitionIn`, transitionInIssue) ??
+    optional(value.transitionOut, `${field}.transitionOut`, transitionOutIssue) ??
     optional(value.keyframes, `${field}.keyframes`, (v, f) => array(v, f, (frame, path) => {
       const issue = clipTransformIssue(frame, path)
       if (issue) return issue
       const point = frame as Record<string, unknown>
-      return range(point.t, `${path}.t`, 0) ?? range(point.opacity, `${path}.opacity`, 0, 1)
+      return range(point.t, `${path}.t`, 0) ??
+        range(point.opacity, `${path}.opacity`, 0, 1) ??
+        optional(point.ease, `${path}.ease`, (v, f) => oneOf(v, f, ['linear', 'ease-in', 'ease-out', 'ease-in-out']))
     })) ??
     optional(value.volumeKeyframes, `${field}.volumeKeyframes`, (v, f) => array(v, f, valuePoint(Infinity)))
 }

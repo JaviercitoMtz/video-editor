@@ -1,4 +1,7 @@
 import { PassThrough } from 'node:stream'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { resolve } from 'node:path'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { addSubtitleTrack, createProject } from '@shared/document/ops'
 import { fileSubtitleStyle } from '@shared/subtitles/files'
@@ -12,7 +15,7 @@ import { startAgentApi } from './agent-api'
 // opening a port or sending anything to a running editor.
 const io = vi.hoisted(() => ({
   createServer: vi.fn((_handle: (req: PassThrough, res: object) => void) => ({ listen: vi.fn(), on: vi.fn() })),
-  on: vi.fn(), send: vi.fn(), allowPath: vi.fn()
+  on: vi.fn(), send: vi.fn(), allowPath: vi.fn(), runExport: vi.fn()
 }))
 vi.mock('http', () => ({ createServer: io.createServer }))
 vi.mock('electron', () => ({
@@ -20,13 +23,14 @@ vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn(), on: io.on },
   BrowserWindow: { getAllWindows: () => [{ webContents: { id: 1, send: io.send } }] }
 }))
-vi.mock('../ipc', () => ({}))
 vi.mock('../media-access', () => ({ allowPath: io.allowPath }))
 vi.mock('../services/media', () => ({}))
 vi.mock('../services/media-analysis', () => ({}))
-vi.mock('../services/reel-import', () => ({}))
+vi.mock('../services/reel-import', () => ({ restoreReelOverlayPaths: vi.fn() }))
 vi.mock('../services/render-verification', () => ({}))
-vi.mock('../ffmpeg/runner', () => ({}))
+vi.mock('../ffmpeg/runner', async importOriginal => ({
+  ...await importOriginal<typeof import('../ffmpeg/runner')>(), runExport: io.runExport
+}))
 
 function editor(name: string) {
   const doc = createProject({ name, width: 1920, height: 1080, fps: 30 })
@@ -42,6 +46,18 @@ beforeAll(() => {
   startAgentApi()
   const respond = io.on.mock.calls.find(([channel]) => channel === 'agent:response')![1]
   io.send.mockImplementation((_, { id, action, payload }) => {
+    if (action === 'capturePreview') {
+      expect(payload.expectedTarget).toEqual(current.target)
+      const { request } = payload
+      const approximations = ['lut-3d', 'stabilization']
+      const result = {
+        base64: 'iVBORw0KGgo=', width: 320, height: 180, approximations,
+        ...(request.kind === 'frame' ? { time: request.t ?? current.playhead }
+          : { columns: request.columns, frames: (request.times ?? [0]).map((time: number) => ({ time, approximations })) })
+      }
+      respond({ sender: { id: 1 } }, { id, ok: true, result })
+      return
+    }
     let result = current
     if (action !== 'getDoc') {
       expect(payload.expectedTarget).toEqual(current.target)
@@ -57,7 +73,12 @@ beforeAll(() => {
     respond({ sender: { id: 1 } }, { id, ok: true, result: structuredClone(result) })
   })
 })
-beforeEach(() => { current = editor('A'); edits = 0 })
+beforeEach(() => {
+  current = editor('A')
+  edits = 0
+  io.allowPath.mockClear()
+  io.runExport.mockClear()
+})
 
 function request(url: string, body?: object, splitAt?: number) {
   const req = Object.assign(new PassThrough(), {
@@ -66,10 +87,13 @@ function request(url: string, body?: object, splitAt?: number) {
   })
   return new Promise<{ status: number; body: ReturnType<typeof JSON.parse> }>(resolve => {
     let status = 0
+    let headers: Record<string, string>
     const [handle] = io.createServer.mock.calls[0]
     handle(req, {
-      writeHead(code: number) { status = code },
-      end(json: string) { resolve({ status, body: JSON.parse(json) }) }
+      writeHead(code: number, values: Record<string, string>) { status = code; headers = values },
+      end(data: string | Buffer) {
+        resolve({ status, body: typeof data === 'string' ? JSON.parse(data) : { headers, data } })
+      }
     })
     const data = Buffer.from(JSON.stringify(body ?? {}))
     if (splitAt !== undefined) req.write(data.subarray(0, splitAt))
@@ -78,7 +102,170 @@ function request(url: string, body?: object, splitAt?: number) {
 }
 
 describe('Agent API v2 HTTP contract', () => {
+  it.each(['/command', '/command/preview'])('keeps request controls separate from strict marker fields on %s', async path => {
+    const marker = { op: 'addMarker', time: 0, label: 'Intro', color: '#aa0022' }
+    const { body: { revision } } = await request('/doc')
+    const response = await request(path, { ...marker, expectedRevision: revision, expectedSequenceId: null,
+      dryRun: false, origin: { label: 'Example' }, idempotencyKey: 'marker-' + path })
+    expect(response.status).toBe(200)
+    expect(io.send.mock.calls.at(-1)![1]).toMatchObject({
+      action: path === '/command' ? 'apply' : 'preview', payload: { origin: { label: 'Example' } }
+    })
+    expect(io.send.mock.calls.at(-1)![1].payload.commands).toEqual([marker])
+  })
+
+  it('reports non-clip edits in the preview diff without applying them', async () => {
+    const doc = structuredClone(current.doc)
+    doc.markers = [{ id: 'm', label: 'Intro', time: 1 }]
+    doc.tracks[0].locked = true
+    doc.canvas.fps = 24
+    expect(await request('/command/preview', { op: 'setDoc', doc })).toMatchObject({
+      status: 200, body: { diff: { markersChanged: true, trackStatesChanged: true, canvasChanged: true, clipsChanged: [] } }
+    })
+    expect(edits).toBe(0)
+  })
+
+  it('migrates legacy dissolves only when loading a file, never in document commands', async () => {
+    const dir = await mkdtemp(resolve(tmpdir(), 'legacy-api-'))
+    try {
+      const path = resolve(dir, 'legacy.json')
+      const doc = { ...current.doc,
+        assets: [{ id: 'a', type: 'color', color: '#ffffff', duration: 0 }],
+        tracks: [{ id: 'v', kind: 'video', clips: [{ id: 'c', assetId: 'a', start: 0, inPoint: 0,
+          outPoint: 2, transitionOut: { type: 'dissolve', duration: 0.25 } }] }]
+      }
+      for (const op of ['setDoc', 'replaceDoc']) {
+        expect(await request('/command', { op, doc })).toMatchObject({ status: 400,
+          body: { code: 'invalid_request', details: { field: op + '.doc.tracks[0].clips[0].transitionOut.type' } } })
+      }
+      expect(edits).toBe(0)
+      await writeFile(path, JSON.stringify(doc))
+      expect(await request('/load-project', { path })).toMatchObject({ status: 200, body: { ok: true } })
+      expect(current.doc.tracks[0].clips[0]).toMatchObject({ id: 'c' })
+      expect(current.doc.tracks[0].clips[0]).not.toHaveProperty('transitionOut')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects invalid export ranges before accepting a job or dispatching a render', async () => {
+    const path = resolve('test.mp4')
+    for (const range of [null, [], '1', {}, { start: -1, end: 1 }, { start: '0', end: 1 },
+      { start: 2, end: 2 }, { start: 2, end: 1 }, { start: 0, end: '3' }]) {
+      const invalid = { status: 400, body: { code: 'invalid_request' } }
+      expect(await request('/export', { path, range })).toMatchObject(invalid)
+      expect(await request('/jobs', { type: 'export', payload: { path, range } })).toMatchObject(invalid)
+    }
+    expect(io.runExport).not.toHaveBeenCalled()
+  })
+
+  it('forwards optional ranges independently of settings for direct and queued export', async () => {
+    current.doc = addSubtitleTrack(current.doc, [{ start: 0, end: 3, text: 'Main' }], fileSubtitleStyle(current.doc.canvas), 0, null)
+    const path = resolve('test.mp4')
+    const settings = { crf: 18 }
+    const range = { start: 0, end: 2.5 }
+    expect(await request('/export', { path, settings })).toMatchObject({ status: 200 })
+    expect(io.runExport.mock.calls[0].slice(4)).toEqual([settings, undefined])
+    expect(await request('/export', { path, settings, range })).toMatchObject({ status: 200 })
+    expect(io.runExport.mock.calls[1].slice(4)).toEqual([settings, range])
+    const result = await request('/jobs', { type: 'export', payload: { path, settings, range } })
+    expect(result.status).toBe(200)
+    await vi.waitFor(() => expect(io.runExport).toHaveBeenCalledTimes(3))
+    expect(io.runExport.mock.calls[2].slice(4)).toEqual([{ ...settings, masterLimiter: true }, range])
+    expect(edits).toBe(0)
+  })
+
+  describe.each(['/export', '/jobs'])('export sequence contract on %s', endpoint => {
+    const render = (args: object) => {
+      const payload = { path: resolve('test.mp4'), ...args }
+      return request(endpoint, endpoint === '/jobs' ? { type: 'export', payload } : payload)
+    }
+    beforeEach(() => {
+      current.target.sequenceId = 'nested'
+      current.doc.sequences = [{ id: 'nested', name: 'White' }]
+      current.doc.assets.push({ id: 'black', type: 'color', color: '#000000', duration: 0 },
+        { id: 'white', type: 'color', color: '#ffffff', duration: 0 })
+      current.doc.tracks.push(
+        { id: 'overlay', kind: 'video', clips: [{ id: 'main', assetId: 'black', start: 0, inPoint: 0, outPoint: 6 }] },
+        { id: 'base', kind: 'video', clips: [{ id: 'nested-clip', assetId: 'white', start: 0, inPoint: 0, outPoint: 2, sequenceId: 'nested' }] }
+      )
+      current.duration = 6
+    })
+
+    it('uses the active sequence by default and supports main and explicit sequence exports', async () => {
+      const { revision, activeSequenceId } = (await request('/doc')).body
+      const preconditions = { expectedRevision: revision, expectedSequenceId: activeSequenceId }
+      const clips = (index: number) => io.runExport.mock.calls[index][0].tracks.flatMap(
+        (track: { clips: { assetId: string }[] }) => track.clips.map(clip => clip.assetId))
+      expect((await render({})).status).toBe(200)
+      expect((await render({ ...preconditions, scope: 'active', range: { start: 0, end: 2 } })).status).toBe(200)
+      expect((await render({ ...preconditions, scope: 'main', range: { start: 2, end: 6 } })).status).toBe(200)
+      current.target.sequenceId = null
+      expect((await render({ scope: 'sequence', sequenceId: 'nested', expectedSequenceId: null })).status).toBe(200)
+      expect((await render({ sequenceId: 'nested' })).status).toBe(200)
+      expect((await render({})).status).toBe(200)
+      await vi.waitFor(() => expect(io.runExport).toHaveBeenCalledTimes(6))
+      expect([0, 1, 2, 3, 4, 5].map(clips)).toEqual([
+        ['white'], ['white'], ['black', 'white'], ['white'], ['white'], ['black', 'white']
+      ])
+      expect(edits).toBe(0)
+    })
+
+    it('rejects stale state, ambiguous targets and ranges beyond the selected view before dispatch', async () => {
+      for (const options of [{ expectedRevision: 'old' }, { expectedSequenceId: null, scope: 'main' }]) {
+        expect(await render(options)).toMatchObject({ status: 409, body: { code: 'revision_conflict' } })
+      }
+      for (const options of [
+        { scope: 'other' }, { scope: 'sequence' }, { sequenceId: 'unknown' }, { sequenceId: '' },
+        { scope: 'main', sequenceId: 'nested' }, { scope: 'active', sequenceId: 'nested' },
+        { range: { start: 0, end: 3 } }, { scope: 'main', range: { start: 0, end: 7 } },
+        { scope: 'sequence', sequenceId: 'nested', range: { start: 2, end: 3 } }
+      ]) expect(await render(options)).toMatchObject({ status: 400, body: { code: 'invalid_request' } })
+      expect(io.runExport).not.toHaveBeenCalled()
+    })
+  })
+
   const commands = [{ op: 'setProjectName', name: 'España' }]
+
+  it('advertises composed captures and returns PNG bytes or revision-bound JSON', async () => {
+    current.target.sequenceId = 'nested'
+    current.playhead = 1.25
+    const revision = (await request('/doc')).body.revision
+    expect((await request('/capabilities')).body.preview).toMatchObject({
+      frame: { endpoint: '/frame', formats: ['json', 'png'] },
+      contactSheet: { endpoint: '/contact-sheet', maxFrames: { max: 24 } }
+    })
+    const json = { ok: true, base64: 'iVBORw0KGgo=', dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      mimeType: 'image/png', width: 320, height: 180, revision, activeSequenceId: 'nested' }
+    expect(await request('/frame')).toMatchObject({ status: 200, body: { ...json, time: 1.25 } })
+    expect(await request('/frame?t=0&maxWidth=320&format=png')).toMatchObject({
+      status: 200, body: { data: Buffer.from('89504e470d0a1a0a', 'hex'), headers: {
+        'Content-Type': 'image/png', 'X-Preview-Approximations': 'lut-3d, stabilization'
+      } }
+    })
+    expect(io.send.mock.calls.at(-1)![1].payload.request).toEqual({ kind: 'frame', t: 0, maxWidth: 320 })
+    expect(await request('/contact-sheet', { times: [2, 1.5, 3], maxFrames: 2 })).toMatchObject({
+      status: 200, body: { ...json, frames: [{ time: 2 }, { time: 1.5 }] }
+    })
+    await request('/contact-sheet', { times: [9], cuts: true })
+    expect(io.send.mock.calls.at(-1)![1].payload.request).toMatchObject({
+      kind: 'contactSheet', times: undefined, maxFrames: 9, columns: 3, thumbWidth: 320
+    })
+    expect(edits).toBe(0)
+  })
+
+  it('rejects invalid capture parameters before requesting any renderer work', async () => {
+    const calls = io.send.mock.calls.length
+    for (const query of ['t=', 't=Infinity', 't=1e999', 't=-1', 't=1&t=2', 't=0x10', 'format=jpg',
+      'maxWidth=319', 'maxWidth=320.5', 'maxWidth=1921', 'unknown=1']) {
+      expect(await request('/frame?' + query)).toMatchObject({ status: 400, body: { code: 'invalid_request' } })
+    }
+    for (const body of [{ times: [] }, { times: null }, { times: ['2'] }, { times: [1, -1] }, { times: Array(25).fill(1) },
+      { cuts: 1 }, { maxFrames: 25 }, { maxFrames: 0 }, { columns: 0 }, { columns: 1.5 }, { thumbWidth: 9999 }, { time: 1 }]) {
+      expect(await request('/contact-sheet', body)).toMatchObject({ status: 400, body: { code: 'invalid_request' } })
+    }
+    expect(io.send.mock.calls.length).toBe(calls)
+  })
 
   it('never commits a malformed, misplaced or unsupported dry run', async () => {
     for (const path of ['/command', '/command/preview', '/macros/apply', '/edit/apply-variant']) {
@@ -251,6 +438,11 @@ describe('Agent API v2 HTTP contract', () => {
       transactionalBatch: true, expectedRevision: true, expectedSequenceId: true, idempotency: true,
       dryRun: true, structuredMoveResult: true, addColor: true, freezeFrame: true, clipCrop: true, vignette: true,
       operations: { addText: { text: 'required', trackId: 'optional' }, addEffect: { intensityKeyframes: 'optional' },
+        addMarker: { time: 'required', label: 'optional', color: 'optional' },
+        updateMarker: { markerId: 'required', patch: 'required' }, removeMarker: { markerId: 'required' },
+        updateTrack: { trackId: 'required', patch: 'required' }, groupClips: { clipIds: 'required' },
+        ungroupClips: { clipIds: 'optional', groupId: 'optional' },
+        setCanvas: { width: 'required', height: 'required', fps: 'optional' },
         cutTranscript: { anchor: 'optional', focus: 'optional', range: 'optional' }, createMulticam: { clipIds: 'required', offsets: 'optional' },
         cutMulticam: { groupId: 'optional', clipId: 'optional', at: 'required', angle: 'required' },
         importSubtitles: { format: 'required', content: 'required', at: 'optional', preset: 'optional' } },

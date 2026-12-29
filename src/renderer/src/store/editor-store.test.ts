@@ -10,7 +10,7 @@ import {
   clipTimelineEnd,
   updateClip as updateDocumentClip
 } from '@shared/document/ops'
-import type { AnyClip, ProjectDocument, VideoClip } from '@shared/types/document'
+import type { AnyClip, EffectClip, ProjectDocument, VideoClip } from '@shared/types/document'
 import { mediaTarget, nearestMediaLane } from '../timeline/media-target'
 import { timelineLanes } from '../timeline/track-names'
 
@@ -790,6 +790,85 @@ describe('editor store', () => {
     expect(useEditorStore.getState().doc.sequences).toHaveLength(0)
   })
 
+  it('drops a reselected clip on redo of a partial unnest before Delete can remove it', () => {
+    const st = useEditorStore.getState()
+    st.split('c1', 5)
+    const [first, second] = videoClips()
+    st.selectMany([first.id, second.id])
+    st.createNestedSequence('Interview')
+    const sequenceId = useEditorStore.getState().activeSequenceId!
+    st.select(first.id)
+    st.unnestSelection()
+    st.undo()
+    expect(videoClips()[0].sequenceId).toBe(sequenceId)
+    st.select(first.id)
+    expect(useEditorStore.getState().selectedClipId).toBe(first.id)
+    st.redo()
+    const restored = useEditorStore.getState()
+    expect(restored.activeSequenceId).toBe(sequenceId)
+    expect(videoClips()[0].sequenceId).toBeUndefined()
+    expect(videoClips()[1].sequenceId).toBe(sequenceId)
+    st.removeSelection()
+    expect(useEditorStore.getState().doc).toBe(restored.doc)
+    expect(restored.selectedClipId).toBeNull()
+    expect(restored.selectedClipIds).toEqual([])
+  })
+
+  it('clears an unnested selection immediately while keeping visible main-timeline selection on undo', () => {
+    const st = useEditorStore.getState()
+    st.split('c1', 5)
+    st.selectMany(videoClips().map(clip => clip.id))
+    st.createNestedSequence('Interview')
+    st.select('c1')
+    st.unnestSelection()
+    expect(useEditorStore.getState().selectedClipIds).toEqual([])
+    st.enterSequence(null)
+    st.select('c1')
+    st.undo()
+    expect(useEditorStore.getState()).toMatchObject({
+      activeSequenceId: null, selectedClipId: 'c1', selectedClipIds: ['c1']
+    })
+  })
+
+  it('rejects stale deletion targets outside the active nested sequence and scopes ripple deletion to it', () => {
+    const doc = structuredClone(seeded())
+    doc.sequences = [{ id: 'nested', name: 'Interview' }]
+    const video = doc.tracks.find(track => track.kind === 'video')!
+    video.clips.push({ ...video.clips[0], id: 'inside', sequenceId: 'nested' })
+    const st = useEditorStore.getState()
+    st.setDoc(doc)
+    st.enterSequence('nested')
+    const before = useEditorStore.getState().doc
+    useEditorStore.setState({ selectedClipId: 'c1', selectedClipIds: ['c1'] })
+    st.remove('c1')
+    st.removeSelection()
+    st.removeSelection(true)
+    expect(st.rippleRemove('c1')).toBe('clip-not-found')
+    expect(useEditorStore.getState().doc).toBe(before)
+    st.select('inside')
+    st.removeSelection(true)
+    expect(videoClips().map(clip => clip.id)).toEqual(['c1'])
+  })
+
+  it('keeps only surviving visible clips in a nested sequence after track removal and group expansion', () => {
+    const doc = structuredClone(addTrack(seeded(), 'video'))
+    doc.sequences = [{ id: 'nested', name: 'Interview' }]
+    const videos = doc.tracks.filter(track => track.kind === 'video')
+    const video = videos.find(track => track.clips.length)!
+    const other = videos.find(track => !track.clips.length)!
+    video.clips[0].groupId = 'shared'
+    video.clips.push({ ...video.clips[0], id: 'inside', sequenceId: 'nested' })
+    other.clips.push({ ...video.clips[0], id: 'removed', sequenceId: 'nested', groupId: undefined })
+    const st = useEditorStore.getState()
+    st.setDoc(doc)
+    st.enterSequence('nested')
+    st.selectMany(['removed', 'inside'])
+    st.removeTrack(other.id)
+    expect(useEditorStore.getState()).toMatchObject({ selectedClipId: 'inside', selectedClipIds: ['inside'] })
+    st.removeSelection()
+    expect(videoClips().map(clip => clip.id)).toEqual(['c1'])
+  })
+
   it('removes empty nested sequence metadata and rejects unknown sequence views', () => {
     const track = useEditorStore.getState().doc.tracks.find((item) => item.kind === 'video')!
     useEditorStore.getState().addClip(track.id, {
@@ -834,6 +913,212 @@ describe('editor store', () => {
     expect(useEditorStore.getState().past).toHaveLength(1)
     useEditorStore.getState().undo()
     expect(videoClips()).toHaveLength(1)
+  })
+
+  it('copies and pastes a mixed multi-clip block preserving relative timing, renewed groups/links, deep clone and single undo', () => {
+    const store = useEditorStore.getState()
+    let doc = createProject({ name: 'multi', width: 1080, height: 1920, fps: 30 })
+    doc = addAsset(doc, { id: 'a1', type: 'video', path: 'C:/v.mp4', duration: 10, hasAudio: true })
+    const vt = doc.tracks.find((t) => t.kind === 'video')!
+    const at = doc.tracks.find((t) => t.kind === 'audio')!
+    const tt = doc.tracks.find((t) => t.kind === 'text')!
+    doc = addTrack(doc, 'effect')
+    const fxTrack = doc.tracks.find((t) => t.kind === 'effect')!
+
+    doc = addClipToTrack(doc, vt.id, {
+      id: 'v1', assetId: 'a1', start: 2, inPoint: 0, outPoint: 3, muted: true,
+      speedRampId: 'ramp-orig', speedRampStep: 0, speedRampTotal: 2,
+      multicam: { groupId: 'mc-1', segmentId: 'seg-1', angle: 0, active: true }
+    })
+    doc = addClipToTrack(doc, at.id, {
+      id: 'au1', assetId: 'a1', start: 2, inPoint: 0, outPoint: 3, volume: 1, muted: false
+    })
+    doc = addClipToTrack(doc, tt.id, {
+      id: 't1', start: 2.5, end: 4, text: 'Título', source: 'manual',
+      style: { fontFamily: 'Arial', fontSize: 64, color: '#ffffff', italic: false, x: 0.5, y: 0.5, align: 'center' }
+    })
+    doc = addClipToTrack(doc, fxTrack.id, {
+      id: 'fx1', start: 3.2, end: 4.7, effect: { type: 'glitch', intensity: 0.6 }
+    })
+    doc = setClipLink(doc, ['v1', 'au1'], 'link-orig')
+    doc = setClipGroup(doc, ['v1', 'au1', 't1', 'fx1'], 'group-orig')
+    store.setDoc(doc)
+
+    store.selectMany(['v1', 'au1', 't1', 'fx1'])
+    store.copy('v1')
+
+    // Clipboard remains compatible with single-clip consumers (e.g. PasteAttributes).
+    const clipBoard = useEditorStore.getState().clipboard!
+    expect(clipBoard.clip.id).toBe('v1')
+    expect(clipBoard.trackId).toBe(vt.id)
+    expect(clipBoard.trackKind).toBe('video')
+    expect(clipBoard.items).toHaveLength(4)
+
+    // Editing the original after copying must not mutate the clipboard snapshot.
+    store.updateClip('t1', { text: 'Editado después' })
+    const pastBeforePaste = useEditorStore.getState().past.length
+
+    store.setPlayhead(10)
+    store.paste()
+
+    const after = useEditorStore.getState()
+    expect(after.past).toHaveLength(pastBeforePaste + 1)
+    expect(after.selectedClipIds).toHaveLength(4)
+    expect(after.selectedClipId).toBe(after.selectedClipIds[0])
+
+    const pasted = after.selectedClipIds.map((id) => allClips().find((c) => c.id === id)!)
+    expect(pasted).toHaveLength(4)
+    const originalIds = new Set(['v1', 'au1', 't1', 'fx1'])
+    for (const c of pasted) expect(originalIds.has(c.id)).toBe(false)
+
+    const pastedVideo = pasted.find((c) => 'assetId' in c && c.muted === true)!
+    const pastedAudio = pasted.find((c) => 'assetId' in c && c.muted === false)!
+    const pastedText = pasted.find((c) => 'text' in c)!
+    const pastedFx = pasted.find((c): c is EffectClip => 'effect' in c && !('assetId' in c))!
+
+    expect(pastedVideo.start).toBeCloseTo(10)
+    expect(clipTimelineEnd(pastedVideo)).toBeCloseTo(13)
+    expect(pastedAudio.start).toBeCloseTo(10)
+    expect(clipTimelineEnd(pastedAudio)).toBeCloseTo(13)
+    expect(pastedText.start).toBeCloseTo(10.5)
+    expect(pastedText.end).toBeCloseTo(12)
+    expect(pastedText.text).toBe('Título')
+    expect(pastedFx.start).toBeCloseTo(11.2)
+    expect(pastedFx.end).toBeCloseTo(12.7)
+
+    // Renewed groupId and linkId shared internally, distinct from originals.
+    expect(pastedVideo.groupId).toBeTruthy()
+    expect(pastedVideo.groupId).not.toBe('group-orig')
+    expect(pasted.every((c) => c.groupId === pastedVideo.groupId)).toBe(true)
+
+    expect(pastedVideo.linkId).toBeTruthy()
+    expect(pastedVideo.linkId).not.toBe('link-orig')
+    expect(pastedAudio.linkId).toBe(pastedVideo.linkId)
+    expect(pastedText.linkId).toBeUndefined()
+    expect(pastedFx.linkId).toBeUndefined()
+
+    // Partial multicam / speedRamp metadata stripped.
+    expect('multicam' in pastedVideo && pastedVideo.multicam).toBeFalsy()
+    expect(pastedVideo.speedRampId).toBeUndefined()
+    expect(pastedVideo.speedRampStep).toBeUndefined()
+    expect(pastedVideo.speedRampTotal).toBeUndefined()
+
+    // Single undo removes the entire pasted block at once.
+    store.undo()
+    expect(allClips().map((c) => c.id).sort()).toEqual(['au1', 'fx1', 't1', 'v1'])
+  })
+
+  it('strips orphan linkId when only one side of a linked pair is in the copied block', () => {
+    const store = useEditorStore.getState()
+    let doc = seeded()
+    const audioTrack = doc.tracks.find((t) => t.kind === 'audio')!
+    const textTrack = doc.tracks.find((t) => t.kind === 'text')!
+    doc = addClipToTrack(doc, audioTrack.id, {
+      id: 'au1', assetId: 'a1', start: 0, inPoint: 0, outPoint: 10, volume: 1, muted: false
+    })
+    doc = addClipToTrack(doc, textTrack.id, {
+      id: 't1', start: 1, end: 3, text: 'hola', source: 'manual',
+      style: { fontFamily: 'Arial', fontSize: 48, color: '#ffffff', italic: false, x: 0.5, y: 0.5, align: 'center' }
+    })
+    doc = setClipLink(doc, ['c1', 'au1'], 'av-link')
+    store.setDoc(doc)
+
+    // Simulate selecting only the video side + text (excluding the linked audio clip).
+    useEditorStore.setState({ selectedClipId: 'c1', selectedClipIds: ['c1', 't1'] })
+    store.copy('c1')
+    store.setPlayhead(15)
+    store.paste()
+
+    const pasted = useEditorStore.getState().selectedClipIds.map((id) => allClips().find((c) => c.id === id)!)
+    expect(pasted).toHaveLength(2)
+    const pastedVideo = pasted.find((c) => 'assetId' in c)!
+    const pastedText = pasted.find((c) => 'text' in c)!
+    expect(pastedVideo.start).toBeCloseTo(15)
+    expect(pastedText.start).toBeCloseTo(16)
+    expect(pastedVideo.linkId).toBeUndefined()
+    expect(pastedText.linkId).toBeUndefined()
+  })
+
+  it('respects locked tracks and avoids collisions by using free or newly created tracks, reverting cleanly on undo', () => {
+    const store = useEditorStore.getState()
+    let doc = seeded()
+    const vt = doc.tracks.find((t) => t.kind === 'video')!
+    const at = doc.tracks.find((t) => t.kind === 'audio')!
+    const tt = doc.tracks.find((t) => t.kind === 'text')!
+    doc = addClipToTrack(doc, at.id, {
+      id: 'au1', assetId: 'a1', start: 0, inPoint: 0, outPoint: 10, volume: 1, muted: false
+    })
+    doc = addClipToTrack(doc, tt.id, {
+      id: 't1', start: 1, end: 2, text: 'nota', source: 'manual',
+      style: { fontFamily: 'Arial', fontSize: 48, color: '#ffffff', italic: false, x: 0.5, y: 0.5, align: 'center' }
+    })
+    doc = setClipLink(doc, ['c1', 'au1'], 'link-1')
+    store.setDoc(doc)
+
+    store.selectMany(['c1', 'au1', 't1'])
+    store.copy('c1')
+
+    // Lock the original video and text tracks; leave audio unlocked (but occupied at t = 0).
+    store.updateTrackState(vt.id, { locked: true })
+    store.updateTrackState(tt.id, { locked: true })
+    const beforePaste = useEditorStore.getState().doc
+
+    // Paste at t = 0 where original audio is also occupied and video/text tracks are locked.
+    store.setPlayhead(0)
+    store.paste()
+
+    const afterPaste = useEditorStore.getState().doc
+    // Locked original video and text tracks were not modified.
+    expect(afterPaste.tracks.find((t) => t.id === vt.id)?.clips).toEqual(beforePaste.tracks.find((t) => t.id === vt.id)?.clips)
+    expect(afterPaste.tracks.find((t) => t.id === tt.id)?.clips).toEqual(beforePaste.tracks.find((t) => t.id === tt.id)?.clips)
+    // Original audio clip on occupied track stays untouched; pasted audio lands on a new track at t = 0.
+    expect(afterPaste.tracks.find((t) => t.id === at.id)?.clips).toEqual(beforePaste.tracks.find((t) => t.id === at.id)?.clips)
+
+    const pasted = useEditorStore.getState().selectedClipIds.map((id) => allClips().find((c) => c.id === id)!)
+    expect(pasted).toHaveLength(3)
+    const pastedVideo = pasted.find((c) => 'assetId' in c && !('volume' in c && 'muted' in c && c.muted === false))!
+    const pastedAudio = pasted.find((c) => 'assetId' in c && c.id !== pastedVideo.id)!
+    const pastedText = pasted.find((c) => 'text' in c)!
+    expect(pastedVideo.start).toBeCloseTo(0)
+    expect(pastedAudio.start).toBeCloseTo(0)
+    expect(pastedText.start).toBeCloseTo(1)
+    expect(pastedVideo.linkId).toBeTruthy()
+    expect(pastedVideo.linkId).toBe(pastedAudio.linkId)
+    expect(pastedVideo.linkId).not.toBe('link-1')
+
+    // Single undo reverts all pasted clips and newly created tracks cleanly.
+    store.undo()
+    expect(useEditorStore.getState().doc.tracks).toEqual(beforePaste.tracks)
+  })
+
+  it('invalidates multi-clip clipboard when any item references a removed or missing asset, while keeping self-contained text/effect blocks', () => {
+    const store = useEditorStore.getState()
+    let doc = seeded()
+    const tt = doc.tracks.find((t) => t.kind === 'text')!
+    doc = addTrack(doc, 'effect')
+    const fxt = doc.tracks.find((t) => t.kind === 'effect')!
+    doc = addClipToTrack(doc, tt.id, {
+      id: 't1', start: 0, end: 2, text: 'hi', source: 'manual',
+      style: { fontFamily: 'Arial', fontSize: 48, color: '#ffffff', italic: false, x: 0.5, y: 0.5, align: 'center' }
+    })
+    doc = addClipToTrack(doc, fxt.id, {
+      id: 'fx1', start: 0.5, end: 1.5, effect: { type: 'flash', intensity: 0.5 }
+    })
+    store.setDoc(doc)
+
+    // Primary clip is text, secondary clip is media ('a1'). Deleting 'a1' must invalidate clipboard.
+    useEditorStore.setState({ selectedClipId: 't1', selectedClipIds: ['t1', 'c1'] })
+    store.copy('t1')
+    expect(useEditorStore.getState().clipboard?.items).toHaveLength(2)
+    store.removeAsset('a1')
+    expect(useEditorStore.getState().clipboard).toBeNull()
+
+    // Self-contained text + effect block survives switching to another project.
+    useEditorStore.setState({ selectedClipId: 't1', selectedClipIds: ['t1', 'fx1'] })
+    store.copy('t1')
+    expect(useEditorStore.getState().clipboard?.items).toHaveLength(2)
+    store.setDoc(createProject({ name: 'Other', width: 1920, height: 1080 }))
+    expect(useEditorStore.getState().clipboard?.items).toHaveLength(2)
   })
 })
 

@@ -1,8 +1,9 @@
+import { railScrub } from './PointBar'
 import { useId, useMemo, useState } from 'react'
-import type { VideoClip, ClipTransform, ColorAdjust, Transition } from '@shared/types/document'
+import type { VideoClip, ClipTransform, ColorAdjust, KeyframeEase, Transition } from '@shared/types/document'
 import { clipTimelineDuration } from '@shared/document/ops'
 import { FULL_CROP, isClipCrop, isStillAsset } from '@shared/document/visual-source'
-import { sampleClipProps } from '@shared/document/keyframes'
+import { keyframeAtPlayhead } from '@shared/document/keyframes'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { Button, Field, IconButton, Input, Select } from '@renderer/ui'
 import {
@@ -28,8 +29,6 @@ import { Check, ColorField, NumberField, Row, Section, Slider, TabBody } from '.
 
 const IDENTITY: ClipTransform = { x: 0, y: 0, scale: 1, rotation: 0 }
 
-const round2 = (n: number): number => Math.round(n * 100) / 100
-
 interface VideoTabProps {
   clip: VideoClip
   locked: boolean
@@ -47,23 +46,31 @@ function useTransform(clip: VideoClip) {
   const updateCoalesced = useEditorStore((s) => s.updateClipCoalesced)
   const upsertKeyframeCoalesced = useEditorStore((s) => s.upsertKeyframeCoalesced)
   const hasKfs = (clip.keyframes?.length ?? 0) > 0
+  const auto = useEditorStore((s) => s.autoFrames)
+  const fps = useEditorStore((s) => s.doc.canvas.fps)
   const dur = clipTimelineDuration(clip)
   const tl = Math.min(dur, Math.max(0, playhead - clip.start))
-  const eff = sampleClipProps(clip, tl)
+  const time = Math.min(dur, Math.round(tl * fps) / fps)
+  const eff = keyframeAtPlayhead(clip, time, fps)
   const t: ClipTransform = hasKfs
     ? { x: eff.x, y: eff.y, scale: eff.scale, rotation: eff.rotation }
     : (clip.transform ?? IDENTITY)
   const setTransform = (patch: Partial<ClipTransform>): void => {
     const field = Object.keys(patch)[0] ?? 'transform'
-    if (hasKfs) upsertKeyframeCoalesced(clip.id, { ...eff, ...patch, t: round2(tl) }, field)
-    else updateCoalesced(clip.id, { transform: { ...t, ...patch } }, `transform.${field}`)
+    if (auto && !hasKfs && time > 0) {
+      updateCoalesced(clip.id, { keyframes: [{ ...eff, t: 0 }, { ...eff, ...patch }] }, field)
+    } else if (hasKfs || auto) {
+      upsertKeyframeCoalesced(clip.id, { ...eff, ...patch }, field)
+    } else {
+      updateCoalesced(clip.id, { transform: { ...t, ...patch } }, `transform.${field}`)
+    }
   }
   const opacity = hasKfs ? eff.opacity : (clip.opacity ?? 1)
   const setOpacity = (v: number): void => {
-    if (hasKfs) upsertKeyframeCoalesced(clip.id, { ...eff, opacity: v, t: round2(tl) }, 'opacity')
+    if (hasKfs) upsertKeyframeCoalesced(clip.id, { ...eff, opacity: v }, 'opacity')
     else updateCoalesced(clip.id, { opacity: v }, 'opacity')
   }
-  return { hasKfs, tl, eff, t, setTransform, opacity, setOpacity }
+  return { hasKfs, eff, t, setTransform, opacity, setOpacity }
 }
 
 function TransitionRow({ clip, edge, locked }: { clip: VideoClip; edge: 'in' | 'out'; locked: boolean }) {
@@ -80,6 +87,7 @@ function TransitionRow({ clip, edge, locked }: { clip: VideoClip; edge: 'in' | '
         {(props) => (
           <Select {...props} size="sm" disabled={locked} value={current?.type ?? 'none'} onChange={(e) => set(e.target.value as 'none' | Transition['type'], current?.duration || 0.5)}>
             <option value="none">Ninguna</option>
+            <option value="pop">Pop</option>
             <option value="fade">Fundido a negro</option>
             {edge === 'in' && <option value="dissolve">Disolvencia cruzada</option>}
           </Select>
@@ -147,7 +155,7 @@ export function VideoBasicoTab({ clip, locked }: VideoTabProps) {
         icon={IconMovimiento}
         collapsible="basico.posicion"
         defaultOpen={false}
-        aside={!isIdentity && <Button size="sm" variant="ghost" disabled={locked} disabledReason="La pista está bloqueada" onClick={() => updateClip(clip.id, { transform: undefined })}>Restablecer</Button>}
+        aside={!isIdentity && <Button size="sm" variant="ghost" disabled={locked} disabledReason="La pista está bloqueada" onClick={() => (hasKfs ? setTransform(IDENTITY) : updateClip(clip.id, { transform: undefined }))}>Restablecer</Button>}
       >
         {hasKfs && <p id={kfNote} className="text-label text-tx3">Tiene fotogramas clave: los cambios van al del cabezal.</p>}
         <Row cols={3}>
@@ -360,23 +368,26 @@ export function VideoMovimientoTab({ clip, locked }: VideoTabProps) {
   const upsertKeyframe = useEditorStore((s) => s.upsertKeyframe)
   const removeKeyframe = useEditorStore((s) => s.removeKeyframe)
   const { still } = useVideoAsset(clip)
-  const { hasKfs, tl, eff } = useTransform(clip)
+  const { hasKfs, eff, setTransform } = useTransform(clip)
   const frames = clip.keyframes ?? []
 
   return (
     <TabBody>
-      <ClipMotionEditor key={`motion:${clip.id}`} clip={clip} locked={locked} />
-      <Section title="Anclar a un sujeto" icon={IconMovimiento}>
-        <MotionButton clipId={clip.id} />
-        <p className="text-label text-tx3">Sigue un detalle del video que hay debajo. Crea puntos de posición y conserva el giro, la escala y la opacidad.</p>
-      </Section>
-
       <Section
         title={`Fotogramas clave${hasKfs ? ` (${frames.length})` : ''}`}
         icon={IconFotogramaClave}
         aside={hasKfs && <Button size="sm" variant="ghost" disabled={locked} disabledReason="La pista está bloqueada" onClick={() => updateClip(clip.id, { keyframes: undefined })}>Quitar todos</Button>}
       >
-        <Button size="sm" icon={IconFotogramaClave} tooltip="Guarda posición, escala, giro y opacidad actuales" disabled={locked} disabledReason="La pista está bloqueada" onClick={() => upsertKeyframe(clip.id, { ...eff, t: round2(tl) })}>
+        <FrameRail key={clip.id} clip={clip} locked={locked} />
+        <Row>
+          <NumberField disabled={locked} label="X" unit="px" value={Number(eff.x.toFixed(2))} onChange={(x) => setTransform({ x })} />
+          <NumberField disabled={locked} label="Y" unit="px" value={Number(eff.y.toFixed(2))} onChange={(y) => setTransform({ y })} />
+        </Row>
+        <Row>
+          <NumberField disabled={locked} label="Giro" unit="°" value={Number(eff.rotation.toFixed(2))} onChange={(rotation) => setTransform({ rotation })} />
+          <NumberField disabled={locked} label="Escala" unit="%" min={1} max={1000} value={Number((eff.scale * 100).toFixed(2))} onChange={(n) => setTransform({ scale: n / 100 })} />
+        </Row>
+        <Button size="sm" icon={IconFotogramaClave} tooltip="Guarda posición, escala, giro y opacidad actuales" disabled={locked} disabledReason="La pista está bloqueada" onClick={() => upsertKeyframe(clip.id, eff)}>
           Añadir fotograma clave en el cabezal
         </Button>
         {hasKfs && (
@@ -399,6 +410,11 @@ export function VideoMovimientoTab({ clip, locked }: VideoTabProps) {
         )}
       </Section>
 
+      <Section title="Anclar a un sujeto" icon={IconMovimiento}>
+        <MotionButton clipId={clip.id} />
+        <p className="text-label text-tx3">Sigue un detalle del video que hay debajo. Crea puntos de posición y conserva el giro, la escala y la opacidad.</p>
+      </Section>
+      <ClipMotionEditor key={`motion:${clip.id}`} clip={clip} locked={locked} />
       {!still && <ClipSpeedRampControl key={`ramp:${clip.id}`} clipId={clip.id} locked={locked} />}
     </TabBody>
   )
@@ -491,5 +507,152 @@ export function VideoMasTab({ clip, locked }: VideoTabProps) {
         </Section>
       )}
     </TabBody>
+  )
+}
+
+function FrameRail({ clip, locked }: VideoTabProps) {
+  const fps = useEditorStore((s) => s.doc.canvas.fps)
+  const auto = useEditorStore((s) => s.autoFrames)
+  const playhead = useEditorStore((s) => s.playhead)
+  const jump = useEditorStore((s) => s.setPlayhead)
+  const frames = clip.keyframes ?? []
+  const duration = clipTimelineDuration(clip)
+  const safeDuration = Math.max(1e-6, duration)
+  const [drag, setDrag] = useState<{ i: number; t: number } | null>(null)
+  const current = Math.max(0, Math.min(duration, playhead - clip.start))
+  const active = frames.findIndex((k) => Math.abs(k.t - current) < 0.5 / fps)
+  const setEase = (ease: KeyframeEase) => {
+    if (locked || active < 0) return
+    useEditorStore.getState().updateClip(clip.id, {
+      keyframes: frames.map((k, i) => i === active ? { ...k, ease: ease === 'linear' ? undefined : ease } : k)
+    })
+  }
+  const bounds = (i: number) => [
+    i ? Math.floor(frames[i - 1].t * fps + 1e-6) + 1 : 0,
+    i + 1 < frames.length ? Math.ceil(frames[i + 1].t * fps - 1e-6) - 1 : Math.floor(duration * fps)
+  ]
+  const limit = (i: number, n: number) => {
+    const [lo, hi] = bounds(i)
+    return Math.max(lo, Math.min(hi, Math.round(n))) / fps
+  }
+  const move = (i: number, t: number) => {
+    if (locked || !frames[i] || !Number.isFinite(t)) return
+    if (t !== frames[i].t) {
+      useEditorStore.getState().updateClip(clip.id, {
+        keyframes: frames.map((k, j) => (i === j ? { ...k, t } : k))
+      })
+    }
+    jump(clip.start + t)
+  }
+  return (
+    <div className="space-y-2 text-label" data-editor-shortcuts="off">
+      <label className="flex items-center gap-2">
+        <input
+          type="checkbox"
+          checked={auto}
+          onChange={(e) => useEditorStore.setState({ autoFrames: e.target.checked })}
+        />
+        Crear claves al cambiar posición o escala
+      </label>
+      <div className="flex justify-between text-tx3">
+        <span>Posición y escala</span>
+        <span>{fps} fps</span>
+      </div>
+      <div
+        className="mx-2 relative h-9 rounded bg-bg0 touch-none"
+        data-rail="transform"
+        style={{ cursor: 'ew-resize' }}
+        {...railScrub(clip.start, duration, fps)}
+      >
+        <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-line2" />
+        <div
+          className="pointer-events-none absolute top-0 h-full w-px bg-danger"
+          style={{ left: `${(current / safeDuration) * 100}%` }}
+        >
+          <span className="absolute top-0 left-1/2 -translate-x-1/2 h-1.5 w-2.5 rounded-b-sm bg-danger" />
+        </div>
+        {frames.map((k, i) => {
+          const t = drag?.i === i ? drag.t : k.t
+          const label = `Fotograma ${Math.round(t * fps)} · ${Math.round(k.scale * 100)} % · X ${Math.round(k.x)} Y ${Math.round(k.y)}`
+          return (
+            <button
+              key={i}
+              title={label}
+              aria-label={label}
+              type="button"
+              className={
+                'absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rotate-45 cursor-ew-resize border border-bg0 ' +
+                (active === i ? 'bg-warn' : 'bg-acc')
+              }
+              style={{ left: `${(t / safeDuration) * 100}%` }}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return
+                e.currentTarget.setPointerCapture(e.pointerId)
+                useEditorStore.getState().setPlaying(false)
+                jump(clip.start + k.t)
+                if (!locked) setDrag({ i, t: k.t })
+              }}
+              onPointerMove={(e) => {
+                if (drag?.i !== i || !e.currentTarget.hasPointerCapture(e.pointerId)) return
+                const rect = e.currentTarget.parentElement!.getBoundingClientRect()
+                const next = limit(i, ((e.clientX - rect.left) / rect.width) * duration * fps)
+                setDrag({ i, t: next })
+                jump(clip.start + next)
+              }}
+              onPointerUp={() => {
+                if (drag?.i === i) move(i, drag.t)
+                setDrag(null)
+              }}
+              onPointerCancel={() => setDrag(null)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') jump(clip.start + k.t)
+                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                  e.preventDefault()
+                  move(i, limit(i, k.t * fps + (e.key === 'ArrowLeft' ? -1 : 1)))
+                }
+              }}
+            />
+          )
+        })}
+      </div>
+      {active >= 0 && (
+        <label className="flex items-center justify-between">
+          Fotograma del clip
+          <input
+            key={frames[active].t}
+            type="number"
+            disabled={locked}
+            className="w-24 rounded bg-bg0 p-1 font-mono"
+            min={bounds(active)[0]}
+            max={bounds(active)[1]}
+            defaultValue={Math.round(frames[active].t * fps)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') e.currentTarget.blur()
+            }}
+            onBlur={(e) => {
+              if (e.target.value) move(active, limit(active, Number(e.target.value)))
+            }}
+          />
+        </label>
+      )}
+      {active >= 0 && (
+        <Field label="Suavizado">
+          {(props) => (
+            <Select
+              {...props}
+              size="sm"
+              disabled={locked}
+              value={frames[active].ease ?? 'linear'}
+              onChange={(e) => setEase(e.target.value as KeyframeEase)}
+            >
+              <option value="linear">Lineal</option>
+              <option value="ease-in">Entrada suave</option>
+              <option value="ease-out">Salida suave</option>
+              <option value="ease-in-out">Entrada y salida</option>
+            </Select>
+          )}
+        </Field>
+      )}
+    </div>
   )
 }

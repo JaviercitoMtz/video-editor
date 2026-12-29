@@ -30,6 +30,10 @@ interface AssetMetadata {
 export interface FileAsset extends AssetMetadata {
   type: Exclude<AssetType, 'color'>
   path: string
+  // Original video stream tags, using ffprobe names (e.g. smpte2084 for PQ).
+  colorTransfer?: string
+  colorPrimaries?: string
+  colorSpace?: string
   // Lightweight copy for live preview. Export and analysis use the original.
   proxyPath?: string
 }
@@ -44,7 +48,7 @@ export interface ColorAsset extends AssetMetadata {
 export type Asset = FileAsset | ColorAsset
 
 export interface Transition {
-  type: 'fade' | 'dissolve'
+  type: 'fade' | 'dissolve' | 'pop'
   duration: number // seconds
 }
 
@@ -55,10 +59,13 @@ export interface ClipTransform {
   rotation: number // degrees
 }
 
-// Full snapshot of the animatable properties at one moment. Values between
-// keyframes interpolate linearly; before the first / after the last they hold.
+export type KeyframeEase = 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out'
+
+// Full snapshot of the animatable properties at one moment. Values hold
+// before the first keyframe and after the last.
 export interface Keyframe {
   t: number // seconds from clip start (timeline time)
+  ease?: KeyframeEase // interpolation to the next keyframe, linear by default
   x: number
   y: number
   scale: number
@@ -118,6 +125,7 @@ export interface CensorshipRegion extends RegionBounds {
 
 // Offset from the editable style anchor, in fractions of the program canvas.
 export interface TextMotionPoint {
+  rotation?: number
   t: number
   dx: number
   dy: number
@@ -242,6 +250,7 @@ export interface VideoClip extends ClipRelations {
   // static transform/opacity above. Kept sorted by t.
   keyframes?: Keyframe[]
   effect?: ClipEffect
+  imageEffect?: ClipEffect
   transitionIn?: Transition
   transitionOut?: Transition
 }

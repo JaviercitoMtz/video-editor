@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import { VerticalReframeDialog } from '@renderer/panels/VerticalReframeDialog'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { Button, Popover, cx } from '@renderer/ui'
 import { IconDesplegar, IconFormatoHorizontal, IconFormatoVertical } from '@renderer/ui/icons'
@@ -23,11 +25,13 @@ export function aspectLabel(width: number, height: number): string {
 
 /** Format chip of the top bar: «9:16 · 1080×1920 · 30 fps ▾». */
 export function FormatPicker() {
+  const [reframe, setReframe] = useState(false)
   const canvas = useEditorStore((s) => s.doc.canvas)
   const setCanvasSize = useEditorStore((s) => s.setCanvasSize)
   const isPreset = CANVAS_PRESETS.some((p) => p.width === canvas.width && p.height === canvas.height)
   const summary = `${aspectLabel(canvas.width, canvas.height)} · ${canvas.width}×${canvas.height} · ${canvas.fps} fps`
   return (
+    <>
     <Popover
       label="Formato del proyecto"
       placement="bottom-start"
@@ -82,11 +86,17 @@ export function FormatPicker() {
               </label>
             )
           })}
+          <Button className="mt-1" icon={IconFormatoVertical} onClick={() => {
+            close()
+            setReframe(true)
+          }}>Reencuadrar a 9:16…</Button>
           <p className="mt-2 border-t border-line pt-2 text-label text-tx3">
             Cuadros por segundo: <span className="font-mono text-tx2">{canvas.fps} fps</span>, los del proyecto. Para exportar a otra velocidad usa Exportar ▸ Avanzado.
           </p>
         </fieldset>
       )}
     </Popover>
+    {reframe && <VerticalReframeDialog close={() => setReframe(false)} />}
+    </>
   )
 }

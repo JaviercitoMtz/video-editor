@@ -19,6 +19,7 @@ import { programFadeOpacity, programFades } from '@shared/document/effects'
 import { BUNDLED_FACES } from '@shared/subtitles/text-style'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { prepareSubtitleAss } from '@renderer/subtitles/wrap-for-export'
+import type { SubtitleCapture } from './frame-capture'
 
 class ReadySubtitleRenderer extends JASSUB {
   private closing = false
@@ -54,20 +55,34 @@ const FONTS = [
   ...BUNDLED_FACES.map(face => bundledUrls[`../../../../resources/fonts/${face.file}`])
 ]
 
+// An OffscreenCanvas worker can finish before Chromium presents its first
+// WebGL bitmap. Probe a small copy, never the transferred canvas's context.
+function subtitlePixels(canvas: HTMLCanvasElement) {
+  const probe = document.createElement('canvas')
+  probe.width = 160
+  probe.height = 90
+  const ctx = probe.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return true
+  ctx.drawImage(canvas, 0, 0, probe.width, probe.height)
+  return ctx.getImageData(0, 0, probe.width, probe.height).data.some(value => value !== 0)
+}
+
 export function SubtitlePreview({
   doc,
   baseCanvasRef,
+  captureRef,
   onReadyChange
 }: {
   doc: ProjectDocument
   baseCanvasRef: RefObject<HTMLCanvasElement | null>
+  captureRef: RefObject<SubtitleCapture | null>
   onReadyChange: (ready: boolean) => void
 }) {
   const hostRef = useRef<HTMLDivElement>(null)
   const fadeRef = useRef<HTMLDivElement>(null)
   const rendererRef = useRef<JASSUB | null>(null)
+  const installedTrack = useRef<string | undefined>(undefined)
   const trackUpdateRef = useRef<Promise<void>>(Promise.resolve())
-  const [content, setContent] = useState<string>()
   const size = doc.canvas
   const [rect, setRect] = useState({ left: 0, top: 0, width: 0, height: 0 })
 
@@ -81,16 +96,6 @@ export function SubtitlePreview({
       if (state.playhead !== previous.playhead) sync(state.playhead)
     })
   }, [doc])
-
-  useEffect(() => {
-    let current = true
-    void prepareSubtitleAss(visibleSubtitles(doc), doc.canvas).then(ass => {
-      if (current) setContent(ass)
-    }).catch(() => {
-      if (current) onReadyChange(false)
-    })
-    return () => { current = false }
-  }, [doc, onReadyChange])
 
   useEffect(() => {
     const sync = (): void => {
@@ -133,7 +138,7 @@ export function SubtitlePreview({
     let frame = 0
     const renderer = new ReadySubtitleRenderer({
       canvas,
-      subContent: content ?? buildAss([], size),
+      subContent: buildAss([], size),
       // Always provide the worker explicitly. Vite's optimized JASSUB module
       // cannot resolve the package's internal relative worker URL in dev.
       workerUrl,
@@ -144,6 +149,8 @@ export function SubtitlePreview({
       queryFonts: false
     })
     rendererRef.current = renderer
+    installedTrack.current = undefined
+    host.dataset.ready = 'false'
 
     const render = (mediaTime: number): void => {
       cancelAnimationFrame(frame)
@@ -154,29 +161,49 @@ export function SubtitlePreview({
           width: size.width,
           height: size.height,
           mediaTime
-        }).catch(() => { if (alive) onReadyChange(false) })
+        }).catch(() => {
+          if (alive) {
+            host.dataset.ready = 'false'
+            onReadyChange(false)
+          }
+        })
       })
     }
-
-    void renderer.ready
-      .then(() => {
-        if (!alive) return
-        host.dataset.ready = 'true'
-        onReadyChange(true)
-        render(useEditorStore.getState().playhead)
-      })
-      .catch(() => {
-        if (alive) {
-          host.dataset.ready = 'false'
-          onReadyChange(false)
-        }
-      })
 
     const unsubscribe = useEditorStore.subscribe((state, previous) => {
       if (state.playhead !== previous.playhead) render(state.playhead)
     })
+    captureRef.current = {
+      async draw(mediaTime, signal) {
+        await trackUpdateRef.current
+        signal.throwIfAborted()
+        if (!alive || host.dataset.ready !== 'true') return null
+        cancelAnimationFrame(frame)
+        // manualRender coalesces requests while the worker is busy. Wait for
+        // the previous seek before asking for this particular ASS image.
+        while (alive && renderer.busy) {
+          await new Promise(requestAnimationFrame)
+          signal.throwIfAborted()
+        }
+        if (!alive) return null
+        // A first seek can coincide with the worker's initial resize. Retry
+        // a transparent bitmap once. A fade may legitimately be transparent.
+        for (let attempt = 0; attempt < 2 && alive; attempt++) {
+          signal.throwIfAborted()
+          await renderer.manualRender({
+            expectedDisplayTime: performance.now(), width: size.width, height: size.height, mediaTime
+          }, true)
+          await new Promise(requestAnimationFrame)
+          await new Promise(requestAnimationFrame)
+          if (attempt || subtitlePixels(canvas)) break
+        }
+        return alive ? canvas : null
+      },
+      restore: render
+    }
     return () => {
       alive = false
+      captureRef.current = null
       cancelAnimationFrame(frame)
       unsubscribe()
       rendererRef.current = null
@@ -190,14 +217,26 @@ export function SubtitlePreview({
 
   useEffect(() => {
     const renderer = rendererRef.current
-    if (!renderer || content === undefined) return
+    if (!renderer) return
+    let current = true
+    // Include font loading and wrapping in the same barrier as setTrack.
+    // A capture immediately after an edit must never read the prior track.
+    const prepared = Promise.all([prepareSubtitleAss(visibleSubtitles(doc), doc.canvas), renderer.ready])
+      .catch(() => undefined)
     trackUpdateRef.current = trackUpdateRef.current
       .catch(() => undefined)
       .then(async () => {
-        await renderer.ready
-        if (rendererRef.current !== renderer) return
+        const result = await prepared
+        if (!current) return
+        if (!result) throw new Error('Subtitle preparation failed')
+        const [content] = result
+        if (rendererRef.current !== renderer || (installedTrack.current === content && hostRef.current?.dataset.ready === 'true')) return
+        installedTrack.current = undefined
         await renderer.renderer.setTrack(content)
-        if (rendererRef.current !== renderer) return
+        if (!current || rendererRef.current !== renderer) return
+        installedTrack.current = content
+        if (hostRef.current) hostRef.current.dataset.ready = 'true'
+        onReadyChange(true)
         await renderer.manualRender(
           {
             expectedDisplayTime: performance.now(),
@@ -208,8 +247,13 @@ export function SubtitlePreview({
           true
         )
       })
-      .catch(() => undefined)
-  }, [content, size.height, size.width])
+      .catch(() => {
+        if (!current) return
+        if (hostRef.current) hostRef.current.dataset.ready = 'false'
+        onReadyChange(false)
+      })
+    return () => { current = false }
+  }, [doc, onReadyChange, size.height, size.width])
 
   return (
     <>

@@ -1,3 +1,4 @@
+import { popPoints } from '@shared/document/clip-pop'
 import { exportSize } from '@shared/export-size'
 import type {
   ProjectDocument,
@@ -15,7 +16,7 @@ import type {
   TrackState
 } from '@shared/types/document'
 import { projectDuration, clipTimelineDuration, clipSpeed } from '@shared/document/ops'
-import { piecewiseExpr, varies } from '@shared/document/keyframes'
+import { piecewiseExpr, varies, type SampledProps } from '@shared/document/keyframes'
 import { isStillAsset } from '@shared/document/visual-source'
 import { compareTimelineEffects, effectExprs, effectIntensityExpr, isPixelEffect, pixelEffectFilter, programFades, vignetteAlphaExpr } from '@shared/document/effects'
 import { dbToGain } from '@shared/document/audio'
@@ -118,10 +119,29 @@ function alphaChain(opacity: number): string {
   return opacity < 1 ? `,format=rgba,colorchannelmixer=aa=${opacity}` : ''
 }
 
+const hasPopIn = (clip: VideoClip): boolean =>
+  clip.transitionIn?.type === 'pop' && clip.transitionIn.duration > 0
+
+const hasPopOut = (clip: VideoClip): boolean =>
+  clip.transitionOut?.type === 'pop' && clip.transitionOut.duration > 0
+
+function hasPop(clip: VideoClip): boolean {
+  return hasPopIn(clip) || hasPopOut(clip)
+}
+
 // True when the clip needs the animated (expression-based) chain.
 // != null (not !== undefined): agent patches can set effect to JSON null.
 function isAnimated(clip: VideoClip): boolean {
-  return (clip.keyframes?.length ?? 0) > 0 || clip.effect != null
+  return (
+    (clip.keyframes?.length ?? 0) > 0 ||
+    clip.effect != null ||
+    clip.imageEffect != null ||
+    hasPop(clip)
+  )
+}
+
+function needsAnimationClock(clip: VideoClip): boolean {
+  return hasPop(clip) || !!clip.keyframes?.some((k, i, all) => i + 1 < all.length && k.ease !== undefined && k.ease !== 'linear')
 }
 
 // Animated video chain: keyframed curves and/or a procedural effect baked
@@ -131,6 +151,8 @@ function isAnimated(clip: VideoClip): boolean {
 // frame size.
 function keyframeChain(opts: {
   sourceVideo: string
+  filterIndex: number
+  fps: number
   clip: VideoClip
   asset: Asset
   base: number // absolute timeline time of the clip's first frame
@@ -154,15 +176,22 @@ function keyframeChain(opts: {
             opacity: clip.opacity ?? 1
           }
         ]
-  const pts = (prop: keyof Omit<Keyframe, 't'>, map: (v: number) => number = (v) => v) =>
-    kfs.map((k) => ({ t: base + k.t, v: map(k[prop]) }))
+  const pts = (prop: keyof SampledProps, map: (v: number) => number = (v) => v) =>
+    kfs.map((k) => ({ t: base + k.t, v: map(k[prop]), ease: k.ease }))
 
   const fmtN = (v: number): string => String(Number(v.toFixed(6)))
   const dur = (clip.outPoint - clip.inPoint) / speed
   const tc = base === 0 ? 't' : `(t-${fmtN(base)})`
   const eff = clip.effect ? effectExprs(clip.effect, tc, dur, H) : {}
 
-  let chain = `${sourceVideo}${adjustChain(clip)},format=yuva420p`
+  // Evaluate pop and eased scale, rotation and alpha on the canvas clock, even when
+  // the source has fewer frames. Keep the original graph for linear clips.
+  const clock = needsAnimationClock(clip) ? `,fps=${opts.fps}:eof_action=pass` : ''
+  let chain = `${sourceVideo}${clock}${adjustChain(clip)},format=yuva420p`
+  if (clip.imageEffect) {
+    const filter = pixelEffectFilter(clip.imageEffect, base, base + dur, H, opts.filterIndex)
+    if (filter) chain += `,${filter},format=yuva420p`
+  }
   if (clip.crop) chain += `,scale=${W}:${H}:force_original_aspect_ratio=decrease,setsar=1`
 
   if (varies(kfs, 'rotation') || kfs[0].rotation !== 0 || eff.rot) {
@@ -177,10 +206,12 @@ function keyframeChain(opts: {
   const w0 = asset.type === 'color' ? W : asset.width || W
   const h0 = asset.type === 'color' ? H : asset.height || H
   const fit = clip.crop ? 1 : Math.min(W / w0, H / h0)
-  const scaleAnimated = varies(kfs, 'scale') || eff.scale !== undefined
+  const pops = popPoints(clip, dur, opts.fps).map((p) => ({ ...p, t: base + p.t }))
+  const scaleAnimated = pops.length > 0 || varies(kfs, 'scale') || eff.scale !== undefined
   let s = varies(kfs, 'scale')
     ? piecewiseExpr(pts('scale', (v) => v * fit))
     : String(Number((kfs[0].scale * fit).toFixed(6)))
+  if (pops.length) s = `(${s})*(${piecewiseExpr(pops)})`
   if (eff.scale) s = `(${s})*(${eff.scale})`
   chain += `,scale=w='max(2,trunc(iw*(${s})/2)*2)':h='max(2,trunc(ih*(${s})/2)*2)'${scaleAnimated ? ':eval=frame' : ''}`
 
@@ -198,6 +229,11 @@ function keyframeChain(opts: {
   const posX = `'(W-w)/2+${xExpr}'`
   const posY = `'(H-h)/2+${yExpr}'`
   return { chain, posX, posY }
+}
+
+// BT.2020 primaries alone also occur in SDR material.
+export function isHdrAsset(asset: Asset): asset is FileAsset & { colorTransfer: 'smpte2084' | 'arib-std-b67' } {
+  return asset.type === 'video' && (asset.colorTransfer === 'smpte2084' || asset.colorTransfer === 'arib-std-b67')
 }
 
 // eq-based color adjustments. Stored as offsets (brightness/contrast 0 =
@@ -268,6 +304,45 @@ export interface ExportOptions {
   // Optional true-peak safety stage on the final master. Disabled by default
   // so existing projects retain byte-for-byte filtergraph behaviour.
   masterLimiter?: boolean | MasterLimiterSettings
+  programLoudness?: boolean | ProgramLoudnessSettings
+}
+
+export interface LoudnormMeasured {
+  input_i: number
+  input_lra: number
+  input_tp: number
+  input_thresh: number
+  target_offset: number
+}
+
+export interface ProgramLoudnessSettings {
+  targetI?: number
+  targetTp?: number
+  targetLra?: number
+  measured?: LoudnormMeasured
+}
+
+export function loudnormFilter(settings: ProgramLoudnessSettings = {}): string {
+  const { targetI = -14, targetTp = -1.5, targetLra = 11, measured } = settings
+  const filter = `loudnorm=I=${targetI}:TP=${targetTp}:LRA=${targetLra}`
+  if (!measured) return filter
+  return filter + `:measured_I=${measured.input_i}:measured_LRA=${measured.input_lra}` +
+    `:measured_TP=${measured.input_tp}:measured_thresh=${measured.input_thresh}` +
+    `:offset=${measured.target_offset}:linear=true`
+}
+
+// FFmpeg prints decimal strings and, for silence, "-inf" / "inf". Keep
+// whatever is finite (e.g. a short clip can have a peak but no integrated I).
+export function readLoudnormStats(stderr: string): Partial<LoudnormMeasured> | undefined {
+  const block = stderr.match(/\{\s*"input_i"\s*:[^{}]*\}/g)?.at(-1)
+  if (!block) return
+  const values = JSON.parse(block)
+  const result: Partial<LoudnormMeasured> = {}
+  for (const field of ['input_i', 'input_lra', 'input_tp', 'input_thresh', 'target_offset'] as const) {
+    const number = Number(values[field])
+    if (Number.isFinite(number)) result[field] = number
+  }
+  return result
 }
 
 export interface MasterLimiterSettings {
@@ -285,6 +360,7 @@ export interface ExportSettings {
   scalePercent?: number
   fps?: number
   masterLimiter?: boolean | MasterLimiterSettings
+  programLoudness?: boolean | ProgramLoudnessSettings
 }
 
 interface CompiledExport {
@@ -292,6 +368,7 @@ interface CompiledExport {
   filterGraph: string
   argsAfterGraph: string[]
   mediaPaths: string[]
+  measurement?: { filterGraph: string; argsAfterGraph: string[] }
 }
 
 export function compileExport(doc: ProjectDocument, opts: ExportOptions): string[] {
@@ -447,7 +524,15 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
   for (const clip of audioClips) registerInputUse(assetById.get(clip.assetId)!, 'a')
 
   const inputArgs: string[] = []
-  const splitFilters: string[] = []
+  const filters: string[] = []
+  const loudness = opts.programLoudness === true ? {} : opts.programLoudness
+  // Collect exactly the same input clocks, trims, fades and mix for pass one.
+  // Preserve interleaved A/V filter order in the regular export graph.
+  const audioFilters = loudness && !loudness.measured ? [] as string[] : undefined
+  const addAudioFilter = (filter: string): void => {
+    filters.push(filter)
+    audioFilters?.push(filter)
+  }
   for (const entry of inputEntries.values()) {
     if (opts.threads) inputArgs.push('-threads', String(Math.max(1, Math.min(4, Math.floor(opts.threads / Math.max(1, inputEntries.size))))))
     if (entry.asset.type === 'image') {
@@ -455,7 +540,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       // Loop the decoded still so even a single-frame GIF named .png works.
       // FFmpeg autodetects its demuxer, which has different input options.
       const output = entry.videoUses > 1 ? `[still${entry.index}]` : `[src${entry.index}v0]`
-      splitFilters.push(
+      filters.push(
         `[${entry.index}:v]trim=end_frame=1,loop=loop=-1:size=1:start=0,settb=1/${fps},` +
         `setpts=N,trim=duration=${entry.imageDuration}${output}`
       )
@@ -476,12 +561,12 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
     if (entry.videoUses > 1) {
       const labels = Array.from({ length: entry.videoUses }, (_, index) => `[src${entry.index}v${index}]`).join('')
       const input = entry.asset.type === 'image' ? `[still${entry.index}]` : `[${entry.index}:v]`
-      splitFilters.push(`${input}split=${entry.videoUses}${labels}`)
+      filters.push(`${input}split=${entry.videoUses}${labels}`)
     }
     if (entry.audioUses > 0) {
       const labels = Array.from({ length: entry.audioUses }, (_, index) => `[src${entry.index}a${index}]`).join('')
       const split = entry.audioUses > 1 ? `,asplit=${entry.audioUses}` : ''
-      splitFilters.push(`[${entry.index}:a]${SOURCE_AUDIO_CLOCK}${split}${labels}`)
+      addAudioFilter(`[${entry.index}:a]${SOURCE_AUDIO_CLOCK}${split}${labels}`)
     }
   }
   const takeInput = (asset: Asset, stream: InputStream): string => {
@@ -496,6 +581,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
   const sourceOffset = (asset: Asset): number =>
     asset.type === 'color' ? 0 : sourceWindows.get(inputKey(asset))?.start ?? 0
 
+  let convertedHdr = false
   const prepVideo = (
     clip: VideoClip,
     asset: Asset,
@@ -518,6 +604,19 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       chain = `${takeInput(asset, 'v')}trim=start=${range.inPoint}:end=${range.outPoint}`
     }
     chain += ',' + setpts
+    if (isHdrAsset(asset)) {
+      convertedHdr = true
+      // Keep the decoded gamut and matrix when known. Transfer-only HDR
+      // needs explicit defaults or zscale cannot find a conversion path.
+      chain += `,setparams=color_trc=${asset.colorTransfer}`
+      if (!asset.colorPrimaries) chain += ':color_primaries=bt2020'
+      if (!asset.colorSpace) chain += ':colorspace=bt2020nc'
+      // Normalize to 100 nits. Map the full PQ (10000) or HLG (1000)
+      // range before any SDR adjustments, scaling or compositing.
+      const peak = asset.colorTransfer === 'smpte2084' ? 100 : 10
+      chain += ',zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709' +
+        `,tonemap=tonemap=hable:desat=0:peak=${peak},zscale=t=bt709:m=bt709:r=tv,format=yuv420p`
+    }
     if (clip.crop) {
       const { x, y, width, height } = clip.crop
       const left = `floor(iw*${x})`
@@ -529,7 +628,6 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
   }
 
   const args: string[] = ['-y', ...inputArgs]
-  const filters: string[] = [...splitFilters]
 
   // Quantize each absolute timeline boundary once. Concatenating independently
   // rounded A/V segments accumulates drift, since concat advances by whichever
@@ -538,6 +636,8 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
   const audioSegments: string[] = []
   let cursor = 0
   let fillerCount = 0
+  // sendcmd targets are graph-wide, including base clips, layers, prerolls and FX.
+  let nextFilterIndex = 0
 
   const pushFiller = (start: number, end: number): void => {
     const g = fillerCount++
@@ -548,7 +648,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       videoSegments.push(`[vg${g}]`)
     }
     if (samples > 0) {
-      filters.push(`anullsrc=r=44100:cl=stereo,atrim=end_sample=${samples}[ag${g}]`)
+      addAudioFilter(`anullsrc=r=44100:cl=stereo,atrim=end_sample=${samples}[ag${g}]`)
       audioSegments.push(`[ag${g}]`)
     }
   }
@@ -568,13 +668,24 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       const st = Math.max(0, dur - clip.transitionOut.duration)
       fades += `,fade=t=out:st=${st}:d=${clip.transitionOut.duration}`
     }
-    const tail = `fps=${fps}:eof_action=pass,tpad=stop_mode=clone:stop=${frames},trim=end_frame=${frames}${fades}[v${i}]`
+    // Resampling after shortest=1 can drop the final animated frame and
+    // make tpad repeat the previous pose. Pop and eased clips already run at fps.
+    const clock = needsAnimationClock(clip) ? '' : `fps=${fps}:eof_action=pass,`
+    const tail = `${clock}tpad=stop_mode=clone:stop=${frames},trim=end_frame=${frames}${fades}[v${i}]`
     if (isAnimated(clip)) {
+      // Let the black canvas reach the closing frame even if the source
+      // ends early. Gate the zero-scale poses by exact segment frame index.
+      const pop = hasPop(clip) && frames > 1
+      const first = hasPopIn(clip) ? 1 : 0
+      const last = frames - (hasPopOut(clip) ? 2 : 1)
+      const overlayTiming = pop ? `enable='between(n,${first},${last})'` : 'shortest=1'
       // Keyframed base clip: animated chain composited over black. Frames
       // here run in segment-local time (concat shifts them later), so the
       // expressions are clip-relative (base 0).
       const kc = keyframeChain({
         sourceVideo: videoSource,
+        filterIndex: nextFilterIndex++,
+        fps,
         clip,
         asset,
         base: 0,
@@ -583,9 +694,10 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
         speed
       })
       filters.push(`${kc.chain}[fg${i}]`)
-      filters.push(`color=c=black:s=${W}x${H}:r=${fps},format=yuv420p,setsar=1[cb${i}]`)
+      const canvasTrim = pop ? `trim=end_frame=${frames},` : ''
+      filters.push(`color=c=black:s=${W}x${H}:r=${fps},${canvasTrim}format=yuv420p,setsar=1[cb${i}]`)
       filters.push(
-        `[cb${i}][fg${i}]overlay=x=${kc.posX}:y=${kc.posY}:shortest=1,` +
+        `[cb${i}][fg${i}]overlay=x=${kc.posX}:y=${kc.posY}:${overlayTiming},` +
           `format=yuv420p,${tail}`
       )
     } else if (t || opacity < 1 || isStillAsset(asset.type)) {
@@ -630,14 +742,14 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       const audioSource = takeInput(asset, 'a')
       // Normalize rate/layout so concat never sees mismatched audio params
       // (sources may be 48 kHz/mono while filler segments are 44.1 kHz stereo).
-      filters.push(
+      addAudioFilter(
         `${audioSource}atrim=start=${clip.inPoint}:end=${clip.outPoint},asetpts=PTS-STARTPTS` +
           `${atempoChain(speed)}${audioProcessingChain(clip.audio, clip.volumeKeyframes, clipVolume, ownerTrack)},` +
           `aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,` +
           `apad=whole_len=${samples},atrim=end_sample=${samples}[a${i}]`
       )
     } else {
-      filters.push(`anullsrc=r=44100:cl=stereo,atrim=end_sample=${samples}[a${i}]`)
+      addAudioFilter(`anullsrc=r=44100:cl=stereo,atrim=end_sample=${samples}[a${i}]`)
     }
     audioSegments.push(`[a${i}]`)
     cursor = end
@@ -648,7 +760,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
   // Concat outputs microsecond timestamps. Use an exact frame clock before
   // compositing so masks at the canvas rate cannot duplicate the last frame.
   filters.push(`${videoSegments.join('')}concat=n=${videoSegments.length}:v=1:a=0,settb=1/${fps},setpts=N[vc]`)
-  filters.push(`${audioSegments.join('')}concat=n=${audioSegments.length}:v=0:a=1,asetpts=N/SR/TB[ac]`)
+  addAudioFilter(`${audioSegments.join('')}concat=n=${audioSegments.length}:v=0:a=1,asetpts=N/SR/TB[ac]`)
 
   let vCur = '[vc]'
   const mixLabels: string[] = []
@@ -686,7 +798,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
     let chain: string
     let pos: string
     if (isAnimated(clip)) {
-      const kc = keyframeChain({ sourceVideo, clip, asset, base: clip.start, W, H, speed })
+      const kc = keyframeChain({ sourceVideo, filterIndex: nextFilterIndex++, fps, clip, asset, base: clip.start, W, H, speed })
       chain = kc.chain
       pos = `x=${kc.posX}:y=${kc.posY}`
     } else {
@@ -718,7 +830,10 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       }
     }
     const enabled = [
-      window(start, end),
+      window(
+        start + (clip.transitionIn?.type === 'pop' ? 0.5 / fps : 0),
+        end - (clip.transitionOut?.type === 'pop' ? 0.95 / fps : 0)
+      ),
       ...blockers.map(blocker => `not(${window(blocker.start, videoEnd(blocker))})`)
     ].join('*')
     const foreground = `[${pre ? 'pr' : 'ov'}${index}]`
@@ -742,7 +857,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       const audioStart = pre.start + pre.freezeFor
       const delayMs = Math.round(audioStart * 1000)
       const gainOffset = (audioStart - pre.rampStart) / pre.duration
-      filters.push(
+      addAudioFilter(
         `${takeInput(asset, 'a')}atrim=start=${preSource}:end=${clip.inPoint},asetpts=PTS-STARTPTS` +
           `${atempoChain(speed)},volume='clip(${gainOffset}+t/${pre.duration},0,1)':eval=frame` +
           `${audioProcessingChain(clip.audio, clip.volumeKeyframes, clip.volume ?? 1, ownerTrackFor(clip))},` +
@@ -770,7 +885,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
 
       if (usesClipAudio(clip, asset)) {
         const delayMs = Math.round(start * 1000)
-        filters.push(
+        addAudioFilter(
           `${takeInput(asset, 'a')}atrim=start=${clip.inPoint}:end=${clip.outPoint},asetpts=PTS-STARTPTS` +
             `${atempoChain(videoSpeed(clip, asset.type))}${audioProcessingChain(clip.audio, clip.volumeKeyframes, clip.volume ?? 1, layer.track)},` +
             `aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay=${delayMs}|${delayMs}[oa${index}]`
@@ -820,7 +935,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       return
     }
     if (isPixelEffect(fx.effect.type)) {
-      const filter = pixelEffectFilter(fx.effect, s, e, H, q, g, `round(T*${fps})/${fps}`)
+      const filter = pixelEffectFilter(fx.effect, s, e, H, nextFilterIndex++, g, `round(T*${fps})/${fps}`)
       if (filter) {
         filters.push(`${vCur}${filter}[vfx${q}]`)
         vCur = `[vfx${q}]`
@@ -877,7 +992,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
       const st = Number(Math.max(0, dur - clip.fadeOut).toFixed(4))
       fades += `,afade=t=out:st=${st}:d=${clip.fadeOut}`
     }
-    filters.push(
+    addAudioFilter(
       `${audioSource}atrim=start=${clip.inPoint}:end=${clip.outPoint},asetpts=PTS-STARTPTS` +
         `${atempoChain(clipSpeed(clip))}${fades}` +
         `${audioProcessingChain(clip.audio, clip.volumeKeyframes, clip.volume ?? 1, ownerTrack)},` +
@@ -891,10 +1006,23 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
   if (mixLabels.length > 0) {
     // duration=first pins the mix to the program audio ([ac], which equals the
     // video length) so trailing music past the last frame doesn't extend the file.
-    filters.push(
+    addAudioFilter(
       `[ac]${mixLabels.join('')}amix=inputs=${mixLabels.length + 1}:normalize=0:duration=first[aout]`
     )
     aOut = '[aout]'
+  }
+
+  let measurement: CompiledExport['measurement']
+  if (loudness && [...inputEntries.values()].some(entry => entry.audioUses > 0)) {
+    const filter = loudnormFilter(loudness)
+    if (audioFilters) {
+      audioFilters.push(`${aOut}${filter}:print_format=json[measured]`)
+      measurement = { filterGraph: audioFilters.join(';'), argsAfterGraph: ['-map', '[measured]', '-vn', '-f', 'null', '-'] }
+    }
+    // Dynamic loudnorm can output 192 kHz. Restore the program sample rate
+    // before the final safety limiter and AAC encoder, including on silence.
+    filters.push(`${aOut}${filter},aresample=44100[aleveled]`)
+    aOut = '[aleveled]'
   }
 
   if (opts.masterLimiter) {
@@ -918,6 +1046,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
 
   if (opts.filterThreads) args.push('-filter_complex_threads', String(opts.filterThreads))
   const output = ['-map', vOut, '-map', aOut]
+  if (convertedHdr) output.push('-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709')
   if (opts.threads) output.push('-threads', String(opts.threads))
   if (opts.encoder === 'nvenc') output.push('-c:v', 'h264_nvenc', '-preset', 'p5', '-tune', 'hq', '-rc', 'vbr', '-cq', String(opts.crf ?? 23), '-b:v', '0')
   else output.push('-c:v', 'libx264', '-preset', opts.encodePreset ?? 'veryfast', '-crf', String(opts.crf ?? 23))
@@ -931,6 +1060,7 @@ export function compileExportPlan(doc: ProjectDocument, opts: ExportOptions): Co
     argsBeforeGraph: args,
     filterGraph: filters.join(';'),
     argsAfterGraph: output,
+    measurement,
     mediaPaths: [...new Set([...inputEntries.values()].map(({ asset }) => asset.path))]
   }
 }

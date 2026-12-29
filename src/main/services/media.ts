@@ -24,6 +24,11 @@ function resolveType(ext: string, hasVideo: boolean): FileAsset['type'] {
   return 'audio'
 }
 
+function colorTag(value?: string): string | undefined {
+  const tag = typeof value === 'string' ? value.trim() : undefined
+  return tag && tag !== 'unknown' ? tag : undefined
+}
+
 export function probe(filePath: string): Promise<FileAsset> {
   return new Promise((resolve, reject) => {
     ffmpeg.ffprobe(filePath, async (err, data) => {
@@ -33,6 +38,9 @@ export function probe(filePath: string): Promise<FileAsset> {
       const ext = extname(filePath).toLowerCase()
       const type = resolveType(ext, !!video)
       const duration = Number(data.format.duration) || 0
+      const colorTransfer = colorTag(video?.color_transfer)
+      const colorPrimaries = colorTag(video?.color_primaries)
+      const colorSpace = colorTag(video?.color_space)
       const stat = await fs.stat(filePath).catch(() => null)
       resolve({
         id: genId('asset'),
@@ -42,6 +50,9 @@ export function probe(filePath: string): Promise<FileAsset> {
         duration: type === 'image' ? 0 : duration,
         width: video?.width,
         height: video?.height,
+        ...(colorTransfer && { colorTransfer }),
+        ...(colorPrimaries && { colorPrimaries }),
+        ...(colorSpace && { colorSpace }),
         hasAudio: !!audio,
         fileSize: stat?.size,
         modifiedAt: stat?.mtimeMs
@@ -79,20 +90,26 @@ export async function extractPcm16k(
 
 // Per-bucket peak amplitudes (0..1) across the whole file, for drawing clip
 // waveforms. Decodes to mono 8 kHz s16le, which is plenty for a thumbnail wave.
-export async function waveform(filePath: string, buckets = 400): Promise<number[]> {
+export async function waveform(filePath: string, buckets?: number): Promise<number[]> {
   const out = join(tmpdir(), `wave_${genId('w')}.raw`)
+  const sampleRate = 8000
   try {
     await new Promise<void>((resolve, reject) => {
       ffmpeg(filePath)
         .noVideo()
         .audioFilters(SOURCE_AUDIO_CLOCK)
         .audioChannels(1)
-        .audioFrequency(8000)
+        .audioFrequency(sampleRate)
         .outputOptions(['-f', 's16le', '-acodec', 'pcm_s16le'])
         .save(out)
         .on('end', () => resolve())
         .on('error', (e) => reject(e))
     })
+    // Use decoded mono s16 length (including timestamp gaps), without another probe.
+    if (buckets === undefined) {
+      const seconds = (await fs.stat(out)).size / (2 * sampleRate)
+      buckets = Math.min(32_000, Math.max(400, Math.ceil(seconds * 10)))
+    }
     const { peaks } = await pcmLevels(out, buckets)
     const result = new Array<number>(buckets).fill(0)
     for (let i = 0; i < peaks.length; i++) result[i] = peaks[i]
@@ -100,7 +117,6 @@ export async function waveform(filePath: string, buckets = 400): Promise<number[
   } finally {
     await fs.unlink(out).catch(() => undefined)
   }
-
 }
 
 // Built-in cut SFX: a short filtered-noise whoosh, synthesized with ffmpeg on

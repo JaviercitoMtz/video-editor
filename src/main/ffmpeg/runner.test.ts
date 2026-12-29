@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, it, expect } from 'vitest'
-import { copyFileSync, mkdirSync, symlinkSync, existsSync, writeFileSync, readFileSync, mkdtempSync, rmSync } from 'fs'
+import { copyFileSync, mkdirSync, symlinkSync, existsSync, writeFileSync, readFileSync, readdirSync, mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { runExport } from './runner'
 import { probe } from '../services/media'
+import { verifyRenderedMedia } from '../services/render-verification'
 import { createProject, addAsset, addClipToTrack, addTrack, updateClip } from '@shared/document/ops'
 
 const fixture = resolve(__dirname, '../../../tests/fixtures/sample.mp4')
@@ -107,7 +108,81 @@ describe('export runner (integration)', () => {
         masterLimiter: { ceilingDb: 1 }
       })
     ).rejects.toThrow('Invalid export master limiter ceiling')
+    for (const programLoudness of [{ targetI: -31 }, { targetTp: 1 }, { targetLra: NaN }, 'yes' as unknown as boolean]) {
+      await expect(runExport(doc, join(suiteDir, 'invalid.mp4'), undefined, undefined, { programLoudness }))
+        .rejects.toThrow('Invalid export')
+    }
   })
+
+  it('levels a quiet, varying mix to -14 LUFS after measuring the whole program', async () => {
+    const asset = await probe(fixture)
+    const doc = createProject({ name: 'levels', width: 160, height: 120, fps: 30 })
+    doc.assets = [asset]
+    doc.tracks = [
+      { id: 'video', kind: 'video', clips: [0.04, 0.12, 0.06, 0.08].map((volume, i) => ({
+        id: 'clip' + i, assetId: asset.id, start: i, inPoint: 0, outPoint: 1, volume
+      })) },
+      { id: 'mix', kind: 'audio', clips: [
+        { id: 'overlay', assetId: asset.id, start: 2, inPoint: 0, outPoint: 1, muted: false, volume: 0.04, fadeIn: 0.5 }
+      ] }
+    ]
+    const out = join(suiteDir, 'levels.mp4')
+    const details: string[] = []
+    await runExport(doc, out, (_, update) => {
+      if (update?.stage === 'preparing') details.push(update.detail)
+    }, undefined, { encoder: 'software', masterLimiter: true, programLoudness: { targetI: -14 } })
+    expect(details).toContain('Midiendo sonoridad del programa…')
+    const report = await verifyRenderedMedia(out)
+    expect(report.valid).toBe(true)
+    expect(Math.abs(report.integratedLufs! + 14)).toBeLessThan(0.6)
+    expect(report.truePeakDbtp).toBeLessThan(0)
+    expect(report.duration).toBeCloseTo(4, 1)
+  }, 30_000)
+
+  it('exports digital silence without passing nonfinite measurements to FFmpeg', async () => {
+    const asset = await probe(fixture)
+    const doc = createProject({ name: 'silence', width: 160, height: 120 })
+    doc.assets = [asset]
+    doc.tracks = [{ id: 'silent', kind: 'audio', clips: [
+      { id: 'zero', assetId: asset.id, start: 0, inPoint: 0, outPoint: 1, muted: false, volume: 0 }
+    ] }]
+    const out = join(suiteDir, 'silence.mp4')
+    await runExport(doc, out, undefined, undefined, { encoder: 'software', programLoudness: true })
+    const report = await verifyRenderedMedia(out)
+    expect(report.valid).toBe(true)
+    expect(report.streams.audio).toBe(1)
+    expect(report.integratedLufs).toBeUndefined()
+    expect(report.truePeakDbtp).toBeUndefined()
+  }, 30_000)
+
+  it('preserves a three-second MP4 when the requested range is outside the montage', async () => {
+    const doc = createProject({ name: 'range', width: 160, height: 120, fps: 30 })
+    doc.assets = [{ id: 'solid', type: 'color', color: '#4488cc', duration: 0 }]
+    doc.tracks = [{ kind: 'video', id: 'v', clips: [
+      { id: 'clip', assetId: 'solid', start: 0, inPoint: 0, outPoint: 3 }
+    ] }]
+    const out = join(suiteDir, 'range.mp4')
+    const settings = { encoder: 'software' } as const
+    await runExport(doc, out, undefined, undefined, settings)
+    expect(await probe(out)).toMatchObject({ type: 'video', duration: 3 })
+    const original = readFileSync(out)
+    for (const start of [4, 3]) {
+      const stages: string[] = []
+      await expect(runExport(doc, out, (_, update) => stages.push(update!.stage), undefined, settings, { start, end: 5 }))
+        .rejects.toMatchObject({ issue: { field: 'export.range' } })
+      expect(stages).toEqual([])
+      const preserved = readFileSync(out)
+      expect(preserved).toHaveLength(original.length)
+      expect(preserved.equals(original)).toBe(true)
+    }
+    // A positive overlap can still have no video frame. FFmpeg exits 0.
+    await expect(runExport(doc, out, undefined, undefined, settings, { start: 2.99999, end: 3 }))
+      .rejects.toThrow(/no video/i)
+    expect(readFileSync(out).equals(original)).toBe(true)
+    expect(readdirSync(suiteDir).filter(file => file.endsWith('.partial.mp4'))).toEqual([])
+    await runExport(doc, out, undefined, undefined, settings, { start: 2, end: 5 })
+    expect((await probe(out)).duration).toBeCloseTo(1, 1)
+  }, 30_000)
 
   it('preserves an existing output when cancelled during real encoding', async () => {
     const asset = await probe(imageFixture)

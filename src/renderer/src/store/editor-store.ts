@@ -90,6 +90,14 @@ const TRIM_LIMIT: Record<TrimLimit, string> = {
   neighbor: 'hay un clip vecino en esa pista'
 }
 export type MoveFeedback = Omit<MoveClipsResult, 'doc'>
+export interface ClipboardItem {
+  clip: AnyClip
+  trackId: string
+  trackKind: TrackKind
+}
+export interface EditorClipboard extends ClipboardItem {
+  items: ClipboardItem[]
+}
 
 export interface EditorState {
   doc: ProjectDocument
@@ -106,6 +114,7 @@ export interface EditorState {
   placementMode: PlacementMode
   mediaTargets: MediaTargets
   draggedAssetId: string | null
+  autoFrames: boolean
   moveCollisionPolicy: MoveCollisionPolicy
   moveFeedback: MoveFeedback | null
   movePreviewActive: boolean
@@ -196,7 +205,7 @@ export interface EditorState {
   enterSequence: (sequenceId: string | null) => void
   unnestSelection: () => void
 
-  clipboard: { clip: AnyClip; trackId: string; trackKind: TrackKind } | null
+  clipboard: EditorClipboard | null
 
   // Gesture coalescing: a drag fires dozens of move/trim commits; group them
   // into a single undo step spanning beginGesture()..endGesture().
@@ -293,11 +302,62 @@ function recordClipOrigin(before: ProjectDocument, after: ProjectDocument, indir
   return changed ? { ...after, tracks } : after
 }
 
+function clipboardItems(clipboard: EditorState['clipboard']): ClipboardItem[] {
+  if (!clipboard) return []
+  return clipboard.items?.length
+    ? clipboard.items
+    : [{ clip: clipboard.clip, trackId: clipboard.trackId, trackKind: clipboard.trackKind }]
+}
+
 // Text and timeline effects are self-contained. A copied media clip is only
 // valid while the original asset belongs to this project.
 function mediaClipboardWithout(clipboard: EditorState['clipboard'], removedAssetId?: string): EditorState['clipboard'] {
-  if (!clipboard || !('assetId' in clipboard.clip)) return clipboard
-  return removedAssetId === undefined || clipboard.clip.assetId === removedAssetId ? null : clipboard
+  if (!clipboard) return null
+  const invalid = clipboardItems(clipboard).some(
+    (item) => 'assetId' in item.clip && (removedAssetId === undefined || item.clip.assetId === removedAssetId)
+  )
+  return invalid ? null : clipboard
+}
+
+function trackHasFreeSlot(
+  track: ProjectDocument['tracks'][number],
+  start: number,
+  end: number,
+  activeSequenceId: string | null
+): boolean {
+  if (track.locked) return false
+  if (track.kind === 'text' || track.kind === 'effect') return true
+  return !(track.clips as AnyClip[]).some(
+    (other) =>
+      (activeSequenceId === null || other.sequenceId === activeSequenceId) &&
+      other.start < end &&
+      start < clipTimelineEnd(other)
+  )
+}
+
+function findPasteTrack(
+  doc: ProjectDocument,
+  preferredTrackId: string,
+  kind: TrackKind,
+  start: number,
+  end: number,
+  activeSequenceId: string | null
+): ProjectDocument['tracks'][number] | undefined {
+  const preferredIndex = doc.tracks.findIndex((t) => t.id === preferredTrackId && t.kind === kind)
+  if (preferredIndex !== -1 && trackHasFreeSlot(doc.tracks[preferredIndex], start, end, activeSequenceId)) {
+    return doc.tracks[preferredIndex]
+  }
+  const ordered =
+    preferredIndex === -1
+      ? doc.tracks
+      : [...doc.tracks.slice(preferredIndex + 1), ...doc.tracks.slice(0, preferredIndex)]
+  if (kind === 'effect') {
+    return (
+      ordered.find((t) => t.kind === kind && !t.hidden && trackHasFreeSlot(t, start, end, activeSequenceId)) ??
+      ordered.find((t) => t.kind === kind && trackHasFreeSlot(t, start, end, activeSequenceId))
+    )
+  }
+  return ordered.find((t) => t.kind === kind && trackHasFreeSlot(t, start, end, activeSequenceId))
 }
 
 function restoreHistoryDocument(snapshot: ProjectDocument, assets: Asset[]): ProjectDocument {
@@ -336,6 +396,12 @@ function rippleTouchesLockedTrack(
 
 function selectionFor(doc: ProjectDocument, clipIds: Iterable<string>): string[] {
   return relatedClipIds(doc, clipIds, { groups: true, links: true })
+}
+
+// Main timeline (null) is the composite view; nested sequences show only their own clips.
+function clipInSequence(doc: ProjectDocument, id: string, sequenceId: string | null) {
+  const clip = findClip(doc, id)?.clip
+  return clip && (!sequenceId || clip.sequenceId === sequenceId) ? clip : undefined
 }
 
 function boundaryPair(
@@ -377,6 +443,17 @@ export const useEditorStore = create<EditorState>((write, get) => {
   let lastMergeKey: string | null = null
   let lastMergeAt = 0
   let finishUiGesture: (() => void) | undefined
+  const keepSelection = (doc: ProjectDocument, activeSequenceId: string | null, selection: TimelineSelection = get()) => {
+    const ids = get().doc.id === doc.id
+      ? selection.selectedClipIds.filter(id => clipInSequence(doc, id, activeSequenceId))
+      : []
+    return { selectedClipIds: ids, selectedClipId: ids.find(id => id === selection.selectedClipId) ?? ids[0] ?? null }
+  }
+  const restoredSelection = (doc: ProjectDocument, selection: TimelineSelection = get()) => {
+    const activeSequenceId = doc.sequences?.some(sequence => sequence.id === selection.activeSequenceId)
+      ? selection.activeSequenceId : null
+    return { activeSequenceId, ...keepSelection(doc, activeSequenceId, selection) }
+  }
   const commit = (
     transform: (doc: ProjectDocument) => ProjectDocument,
     mergeKey?: string,
@@ -429,6 +506,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
     placementMode: 'free',
     mediaTargets: {},
     draggedAssetId: null,
+    autoFrames: false,
     moveCollisionPolicy: 'reject',
     moveFeedback: null,
     movePreviewActive: false,
@@ -660,42 +738,42 @@ export const useEditorStore = create<EditorState>((write, get) => {
         'El deslizamiento requiere clips contiguos y margen en todas las pistas enlazadas.')
     },
     remove: (clipId) => {
-      if (!allEditable(get().doc, [clipId])) return
       get().finishUiGesture()
+      const { doc, activeSequenceId } = get()
+      if (!clipInSequence(doc, clipId, activeSequenceId) || !allEditable(doc, [clipId])) return
       commit((d) => removeOp(d, clipId))
-      if (get().selectedClipIds.includes(clipId)) {
-        const remaining = get().selectedClipIds.filter((id) => id !== clipId)
-        set({ selectedClipId: remaining[0] ?? null, selectedClipIds: remaining })
-      }
+      set(keepSelection(get().doc, activeSequenceId))
     },
     removeSelection: (ripple = false) => {
-      const { doc, selectedClipIds, selectedClipId } = get()
-      const ids = selectionFor(doc, selectedClipIds.length > 0 ? selectedClipIds : selectedClipId ? [selectedClipId] : [])
-      if (ids.length === 0 || !allEditable(doc, ids)) return
       get().finishUiGesture()
+      const { doc, activeSequenceId, selectedClipIds, selectedClipId } = get()
+      const selected = selectedClipIds.length ? selectedClipIds : selectedClipId ? [selectedClipId] : []
+      // Stale IDs must neither seed a group deletion nor be pulled in by a link.
+      const inSequence = (id: string) => clipInSequence(doc, id, activeSequenceId)
+      const ids = selectionFor(doc, selected.filter(inSequence)).filter(inSequence)
+      if (ids.length === 0 || !allEditable(doc, ids)) return
       if (ripple) {
         const ranges = ids
           .map((id) => findClip(doc, id)?.clip)
           .filter((clip): clip is AnyClip => Boolean(clip))
           .map((clip) => ({ start: clip.start, end: clipTimelineEnd(clip) }))
-        if (rippleTouchesLockedTrack(doc, Math.min(...ranges.map((range) => range.start)), get().activeSequenceId ?? undefined)) return
-        commit((d) => removeTimeRangesOp(d, ranges, get().activeSequenceId ?? undefined), undefined, true, true)
+        if (rippleTouchesLockedTrack(doc, Math.min(...ranges.map((range) => range.start)), activeSequenceId ?? undefined)) return
+        commit((d) => removeTimeRangesOp(d, ranges, activeSequenceId ?? undefined), undefined, true, true)
       } else {
         commit((d) => ids.reduce((next, id) => removeOp(next, id), d))
       }
       set({ selectedClipId: null, selectedClipIds: [] })
     },
     rippleRemove: (clipId) => {
-      const { doc } = get()
-      const clip = findClip(doc, clipId)?.clip
+      const { doc, activeSequenceId } = get()
+      const clip = clipInSequence(doc, clipId, activeSequenceId)
       if (!clip) return 'clip-not-found'
       if (!allEditable(doc, [clipId]) || rippleTouchesLockedTrack(doc, clip.start, clip.sequenceId)) return 'locked-track'
       get().finishUiGesture()
       applyTimelineEdit((d) => rippleRemoveOp(d, clipId), 'Cerrar ese hueco desincronizaría un enlace.', true)
       const next = get().doc
       if (next === doc) return 'incompatible-link'
-      const remaining = get().selectedClipIds.filter(id => findClip(next, id))
-      set({ selectedClipId: remaining[0] ?? null, selectedClipIds: remaining })
+      set(keepSelection(next, activeSequenceId))
       return 'removed'
     },
     duplicate: (clipId) => {
@@ -785,11 +863,46 @@ export const useEditorStore = create<EditorState>((write, get) => {
       commit((d) => removeKeyframeOp(d, clipId, t))
     },
     copy: (clipId) => {
-      const found = findClip(get().doc, clipId)
-      if (!found) return
-      const kind = get().doc.tracks.find((t) => t.id === found.trackId)?.kind
-      if (!kind) return
-      set({ clipboard: { clip: found.clip, trackId: found.trackId, trackKind: kind } })
+      const { doc, selectedClipIds, activeSequenceId } = get()
+      const view = projectSequenceView(doc, activeSequenceId)
+      const inActiveView = findClip(view, clipId)
+      const primary = inActiveView ?? findClip(doc, clipId)
+      if (!primary) return
+      const primaryKind = doc.tracks.find((t) => t.id === primary.trackId)?.kind
+      if (!primaryKind) return
+
+      const cloneEntry = (clip: AnyClip, trackId: string, trackKind: TrackKind): ClipboardItem => ({
+        clip: structuredClone(clip),
+        trackId,
+        trackKind
+      })
+
+      const primaryItem = cloneEntry(primary.clip, primary.trackId, primaryKind)
+      let items: ClipboardItem[] = [primaryItem]
+
+      if (inActiveView && selectedClipIds.includes(clipId) && selectedClipIds.length > 1) {
+        const seen = new Set<string>()
+        const collected: ClipboardItem[] = []
+        for (const id of selectedClipIds) {
+          if (seen.has(id)) continue
+          seen.add(id)
+          const entry = id === clipId ? primary : findClip(view, id)
+          if (!entry) continue
+          const kind = doc.tracks.find((t) => t.id === entry.trackId)?.kind
+          if (!kind) continue
+          collected.push(id === clipId ? primaryItem : cloneEntry(entry.clip, entry.trackId, kind))
+        }
+        if (collected.length > 0) items = collected
+      }
+
+      set({
+        clipboard: {
+          clip: primaryItem.clip,
+          trackId: primaryItem.trackId,
+          trackKind: primaryItem.trackKind,
+          items
+        }
+      })
     },
     pasteAttributes: (source, clipIds, groups) => {
       const result = pasteAttributesOp(get().doc, source, clipIds, groups, get().activeSequenceId)
@@ -797,39 +910,153 @@ export const useEditorStore = create<EditorState>((write, get) => {
       return result.updatedClipIds
     },
     paste: () => {
-      const { clipboard, doc, playhead } = get()
+      const { clipboard, doc, playhead, activeSequenceId } = get()
       if (!clipboard) {
         set({ timelineEditError: 'Copia un clip del proyecto antes de pegar.' })
         return
       }
-      // Same track if it still exists, otherwise the first track of that kind.
-      const track =
-        doc.tracks.find((t) => t.id === clipboard.trackId) ??
-        doc.tracks.find((t) => t.kind === clipboard.trackKind)
-      if (!track || track.kind !== clipboard.trackKind || track.locked) {
-        set({ timelineEditError: 'Para pegar necesitas una pista compatible y desbloqueada.' })
+      const items = clipboardItems(clipboard)
+      if (items.length === 0) {
+        set({ timelineEditError: 'Copia un clip del proyecto antes de pegar.' })
         return
       }
-      const newId = genId('clip')
-      const src = clipboard.clip
-      const clip: AnyClip =
-        'outPoint' in src
-          ? { ...src, id: newId, start: playhead, groupId: undefined, linkId: undefined, sequenceId: get().activeSequenceId ?? undefined }
-          : {
-              ...src,
-              id: newId,
-              start: playhead,
-              end: playhead + clipTimelineDuration(src),
-              groupId: undefined,
-              linkId: undefined,
-              sequenceId: get().activeSequenceId ?? undefined
-            }
-      if (clipIssue(clip, 'paste', track.kind, new Map(doc.assets.map(asset => [asset.id, asset])))) {
-        set({ clipboard: null, timelineEditError: 'El clip copiado ya no es válido en este proyecto. Vuelve a copiarlo.' })
+      if (items.length === 1) {
+        const single = items[0]
+        // Same track if it still exists, otherwise the first track of that kind.
+        const track =
+          doc.tracks.find((t) => t.id === single.trackId) ??
+          doc.tracks.find((t) => t.kind === single.trackKind)
+        if (!track || track.kind !== single.trackKind || track.locked) {
+          set({ timelineEditError: 'Para pegar necesitas una pista compatible y desbloqueada.' })
+          return
+        }
+        const newId = genId('clip')
+        const src = structuredClone(single.clip)
+        const clip: AnyClip =
+          'outPoint' in src
+            ? { ...src, id: newId, start: playhead, groupId: undefined, linkId: undefined, sequenceId: activeSequenceId ?? undefined }
+            : {
+                ...src,
+                id: newId,
+                start: playhead,
+                end: playhead + clipTimelineDuration(src),
+                groupId: undefined,
+                linkId: undefined,
+                sequenceId: activeSequenceId ?? undefined
+              }
+        if (clipIssue(clip, 'paste', track.kind, new Map(doc.assets.map(asset => [asset.id, asset])))) {
+          set({ clipboard: null, timelineEditError: 'El clip copiado ya no es válido en este proyecto. Vuelve a copiarlo.' })
+          return
+        }
+        applyTimelineEdit(d => addClipToTrack(d, track.id, clip), 'El clip copiado no cabe en esa pista.')
+        if (get().doc !== doc) set({ selectedClipId: newId, selectedClipIds: [newId] })
         return
       }
-      applyTimelineEdit(d => addClipToTrack(d, track.id, clip), 'El clip copiado no cabe en esa pista.')
-      if (get().doc !== doc) set({ selectedClipId: newId, selectedClipIds: [newId] })
+
+      const anchorStart = Math.min(...items.map((item) => item.clip.start))
+      const groupCounts = new Map<string, number>()
+      const linkCounts = new Map<string, number>()
+      for (const item of items) {
+        if (item.clip.groupId) groupCounts.set(item.clip.groupId, (groupCounts.get(item.clip.groupId) ?? 0) + 1)
+        if ('outPoint' in item.clip && item.clip.linkId) {
+          linkCounts.set(item.clip.linkId, (linkCounts.get(item.clip.linkId) ?? 0) + 1)
+        }
+      }
+      const groupMap = new Map<string, string>()
+      const linkMap = new Map<string, string>()
+      const mapGroup = (oldId?: string): string | undefined => {
+        if (!oldId || (groupCounts.get(oldId) ?? 0) < 2) return undefined
+        let mapped = groupMap.get(oldId)
+        if (!mapped) {
+          mapped = genId('group')
+          groupMap.set(oldId, mapped)
+        }
+        return mapped
+      }
+      const mapLink = (oldId?: string): string | undefined => {
+        if (!oldId || (linkCounts.get(oldId) ?? 0) < 2) return undefined
+        let mapped = linkMap.get(oldId)
+        if (!mapped) {
+          mapped = genId('link')
+          linkMap.set(oldId, mapped)
+        }
+        return mapped
+      }
+
+      const assetsById = new Map(doc.assets.map((asset) => [asset.id, asset]))
+      const sequenceId = activeSequenceId ?? undefined
+      const prepared: Array<{ entry: ClipboardItem; clip: AnyClip; end: number; newLinkId?: string }> = []
+
+      for (const entry of items) {
+        const newId = genId('clip')
+        const start = playhead + (entry.clip.start - anchorStart)
+        const duration = clipTimelineDuration(entry.clip)
+        const newGroupId = mapGroup(entry.clip.groupId)
+        const newLinkId = 'outPoint' in entry.clip ? mapLink(entry.clip.linkId) : undefined
+        const src = structuredClone(entry.clip)
+        delete src.groupId
+        delete src.linkId
+        delete src.speedRampId
+        delete src.speedRampStep
+        delete src.speedRampTotal
+        delete src.sequenceId
+        if ('multicam' in src) delete src.multicam
+
+        const clip: AnyClip =
+          'outPoint' in src
+            ? {
+                ...src,
+                id: newId,
+                start,
+                ...(newGroupId ? { groupId: newGroupId } : {}),
+                ...(sequenceId !== undefined ? { sequenceId } : {})
+              }
+            : {
+                ...src,
+                id: newId,
+                start,
+                end: start + duration,
+                ...(newGroupId ? { groupId: newGroupId } : {}),
+                ...(sequenceId !== undefined ? { sequenceId } : {})
+              }
+
+        if (clipIssue(clip, 'paste', entry.trackKind, assetsById)) {
+          set({ clipboard: null, timelineEditError: 'Los clips copiados ya no son válidos en este proyecto. Vuelve a copiarlos.' })
+          return
+        }
+        const end = 'outPoint' in clip ? clipTimelineEnd(clip) : clip.end
+        prepared.push({ entry, clip, end, newLinkId })
+      }
+
+      applyTimelineEdit((current) => {
+        let next = current
+        for (const item of prepared) {
+          let target = findPasteTrack(next, item.entry.trackId, item.entry.trackKind, item.clip.start, item.end, activeSequenceId)
+          if (!target) {
+            next = addTrackOp(next, item.entry.trackKind)
+            target = next.tracks.filter((t) => t.kind === item.entry.trackKind).at(-1)!
+          }
+          const placed = addClipToTrack(next, target.id, item.clip)
+          if (placed === next) return current
+          next = placed
+        }
+        const linksToApply = new Map<string, string[]>()
+        for (const item of prepared) {
+          if (!item.newLinkId) continue
+          const ids = linksToApply.get(item.newLinkId) ?? []
+          ids.push(item.clip.id)
+          linksToApply.set(item.newLinkId, ids)
+        }
+        for (const [newLinkId, clipIds] of linksToApply) {
+          next = setClipLink(next, clipIds, newLinkId)
+        }
+        return next
+      }, 'No se pudieron pegar los clips copiados.')
+
+      if (get().doc !== doc) {
+        const pastedIds = prepared.map((item) => item.clip.id)
+        set({ selectedClipId: pastedIds[0] ?? null, selectedClipIds: pastedIds })
+      }
     },
     updateClip: (clipId, patch) => {
       const result = updateClipWithResult(get().doc, clipId, patch)
@@ -985,25 +1212,13 @@ export const useEditorStore = create<EditorState>((write, get) => {
           sequences: (current.sequences ?? []).filter((sequence) => used.has(sequence.id))
         }
       })
-      if (
-        get().activeSequenceId &&
-        !get().doc.sequences?.some((sequence) => sequence.id === get().activeSequenceId)
-      ) {
-        set({ activeSequenceId: null })
-      }
+      set(restoredSelection(get().doc))
     },
     addTrack: (kind) => commit((d) => addTrackOp(d, kind)),
     removeTrack: (trackId) => {
       if (get().doc.tracks.find((track) => track.id === trackId)?.locked) return
       commit((d) => removeTrackOp(d, trackId))
-      // Selection may have lived on the removed track.
-      const sel = get().selectedClipId
-      if (sel) {
-        const stillThere = get().doc.tracks.some((t) =>
-          (t.clips as AnyClip[]).some((c) => c.id === sel)
-        )
-        if (!stillThere) set({ selectedClipId: null, selectedClipIds: [] })
-      }
+      set(keepSelection(get().doc, get().activeSequenceId))
     },
 
     clipboard: null,
@@ -1248,7 +1463,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
       if (past.length === 0) return
       const previous = past[past.length - 1]
       if (!('tracks' in previous)) {
-        set({ ...previous.before, past: past.slice(0, -1), future: [previous, ...future] })
+        set({ ...previous.before, ...restoredSelection(doc, previous.before), past: past.slice(0, -1), future: [previous, ...future] })
         return
       }
       // Assets are an accumulating media bin, not an undoable edit — carry the
@@ -1260,11 +1475,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
         clipboard: restored.id === doc.id ? get().clipboard : mediaClipboardWithout(get().clipboard),
         past: past.slice(0, -1),
         future: [doc, ...future],
-        selectedClipId: null,
-        selectedClipIds: [],
-        activeSequenceId: restored.sequences?.some((sequence) => sequence.id === get().activeSequenceId)
-          ? get().activeSequenceId
-          : null
+        ...restoredSelection(restored)
       })
     },
     redo: () => {
@@ -1274,7 +1485,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
       if (future.length === 0) return
       const next = future[0]
       if (!('tracks' in next)) {
-        set({ ...next.after, past: [...past, next], future: future.slice(1) })
+        set({ ...next.after, ...restoredSelection(doc, next.after), past: [...past, next], future: future.slice(1) })
         return
       }
       const restored = restoreHistoryDocument(next, doc.assets)
@@ -1283,11 +1494,7 @@ export const useEditorStore = create<EditorState>((write, get) => {
         clipboard: restored.id === doc.id ? get().clipboard : mediaClipboardWithout(get().clipboard),
         past: [...past, doc],
         future: future.slice(1),
-        selectedClipId: null,
-        selectedClipIds: [],
-        activeSequenceId: restored.sequences?.some((sequence) => sequence.id === get().activeSequenceId)
-          ? get().activeSequenceId
-          : null
+        ...restoredSelection(restored)
       })
     }
   }

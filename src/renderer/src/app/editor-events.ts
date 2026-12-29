@@ -39,7 +39,7 @@ export function takeTextTabRequest(): TextTab | undefined {
   return tab
 }
 
-export type AudioTab = 'mezcla' | 'silencios' | 'musica'
+export type AudioTab = 'mezcla' | 'silencios' | 'muletillas' | 'musica'
 export const AUDIO_TAB_EVENT = 'editor:audio-tab'
 let pendingAudioTab: AudioTab | undefined
 

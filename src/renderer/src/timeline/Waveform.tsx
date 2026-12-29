@@ -46,7 +46,9 @@ export function Waveform({
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas || !peaks || peaks.length === 0 || assetDuration <= 0) return
-    const w = Math.max(1, Math.floor(widthPx))
+    // A long clip can span millions of CSS pixels. Keep the backing canvas
+    // within Chromium's dimension limit and stretch it to the clip via CSS.
+    const w = Math.min(32_000, Math.max(1, Math.floor(widthPx)))
     const h = Math.max(1, Math.floor(heightPx))
     canvas.width = w
     canvas.height = h
@@ -58,8 +60,11 @@ export function Waveform({
     const span = ((outPoint - inPoint) / assetDuration) * peaks.length
     const mid = h / 2
     for (let x = 0; x < w; x++) {
-      const idx = Math.min(peaks.length - 1, Math.floor(i0 + (x / w) * span))
-      const amp = Math.max(0.05, peaks[idx]) * mid
+      const first = Math.max(0, Math.floor(i0 + (x / w) * span))
+      const end = Math.min(peaks.length, Math.ceil(i0 + ((x + 1) / w) * span))
+      let peak = 0.05
+      for (let i = first; i < end; i++) peak = Math.max(peak, peaks[i])
+      const amp = peak * mid
       ctx.fillRect(x, mid - amp, 1, amp * 2)
     }
   }, [peaks, assetDuration, inPoint, outPoint, widthPx, heightPx])

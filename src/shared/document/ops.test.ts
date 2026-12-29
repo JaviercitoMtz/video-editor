@@ -1,4 +1,7 @@
 import { describe, it, expect } from 'vitest'
+import { popScale } from './clip-pop'
+import { sampleEffectIntensity } from './effects'
+import { sampleClipProps } from './keyframes'
 import {
   createProject,
   addAsset,
@@ -60,6 +63,115 @@ function baseDoc(): ProjectDocument {
 
 const videoClips = (doc: ProjectDocument): VideoClip[] =>
   (doc.tracks.find((t) => t.kind === 'video') as { clips: VideoClip[] }).clips
+
+describe('video automation at cut boundaries', () => {
+  function animatedDoc(duration = 0.5, ease: 'ease-in' | 'ease-in-out' = 'ease-in'): ProjectDocument {
+    return updateClip<VideoClip>(baseDoc(), 'c1', {
+      outPoint: 4,
+      keyframes: [
+        { t: 0, x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, ease },
+        { t: 4, x: 100, y: 20, scale: 2, rotation: 90, opacity: 0 }
+      ],
+      imageEffect: { type: 'grayscale', intensityKeyframes: [{ t: 0, value: 0 }, { t: 4, value: 1 }] },
+      transitionIn: { type: 'pop', duration },
+      transitionOut: { type: 'pop', duration }
+    })
+  }
+
+  function expectWindow(piece: VideoClip, source: VideoClip, from: number, to: number) {
+    const duration = to - from
+    expect(sampleClipProps(piece, 0)).toEqual(sampleClipProps(source, from))
+    expect(sampleClipProps(piece, duration)).toEqual(sampleClipProps(source, to))
+    expect(piece.imageEffect?.intensityKeyframes).toEqual([
+      { t: 0, value: from / 4 }, { t: duration, value: to / 4 }
+    ])
+    expect(sampleEffectIntensity(piece.imageEffect!, duration / 2)).toBe((from + to) / 8)
+  }
+
+  it('splits at 25 px and 50% grayscale without a pop on either side of the seam', () => {
+    const doc = animatedDoc()
+    const [source] = videoClips(doc)
+    const [head, tail] = videoClips(splitClip(doc, 'c1', 2))
+    expect(sampleClipProps(source, 2).x).toBe(25)
+    expectWindow(head, source, 0, 2)
+    expectWindow(tail, source, 2, 4)
+    expect(head.keyframes?.[0].ease).toBe('ease-in')
+    expect(sampleEffectIntensity(tail.imageEffect!, 0)).toBe(0.5)
+    expect(head.transitionIn).toEqual(source.transitionIn)
+    expect(head.transitionOut).toBeUndefined()
+    expect(tail.transitionIn).toBeUndefined()
+    expect(tail.transitionOut).toEqual(source.transitionOut)
+    expect(popScale(head, 2 - 1 / 30, 2, 30)).toBe(1)
+    expect(popScale(tail, 0, 2, 30)).toBe(1)
+  })
+
+  it('limits each exterior pop to the duration of its own split piece', () => {
+    const [head, tail] = videoClips(splitClip(animatedDoc(4), 'c1', 1))
+    expect(head.transitionIn?.duration).toBe(1)
+    expect(tail.transitionOut?.duration).toBe(3)
+  })
+
+  it.each(['in', 'out'] as const)('trims the %s edge and clamps both transitions', edge => {
+    const doc = animatedDoc(3)
+    const [piece] = videoClips(trimClip(doc, 'c1', edge, edge === 'in' ? 2 : -2))
+    expectWindow(piece, videoClips(doc)[0], edge === 'in' ? 2 : 0, edge === 'in' ? 4 : 2)
+    expect(piece.transitionIn).toEqual({ type: 'pop', duration: 2 })
+    expect(piece.transitionOut).toEqual({ type: 'pop', duration: 2 })
+  })
+
+  it('keeps the original easing at an exact cut and on surviving interior keyframes', () => {
+    const doc = updateClip<VideoClip>(animatedDoc(), 'c1', {
+      keyframes: [0, 1, 2, 4].map(t => ({
+        t, x: t * 10, y: 0, scale: 1, rotation: 0, opacity: 1, ease: 'ease-out'
+      }))
+    })
+    const [, tail] = videoClips(splitClip(doc, 'c1', 1))
+    expect(tail.keyframes?.map(({ t, ease }) => [t, ease])).toEqual([
+      [0, 'ease-out'], [1, 'ease-out'], [3, 'ease-out']
+    ])
+    expect(sampleClipProps(tail, 0.5).x).toBe(17.5)
+  })
+
+  it('removes an interior interval without adding transitions at the new seam', () => {
+    const doc = animatedDoc(3)
+    const [source] = videoClips(doc)
+    const [head, tail] = videoClips(removeTimeRanges(doc, [{ start: 1, end: 2 }]))
+    expectWindow(head, source, 0, 1)
+    expectWindow(tail, source, 2, 4)
+    expect(head.transitionIn).toEqual({ type: 'pop', duration: 1 })
+    expect(head.transitionOut).toBeUndefined()
+    expect(tail.transitionIn).toBeUndefined()
+    expect(tail.transitionOut).toEqual({ type: 'pop', duration: 2 })
+    expect(popScale(head, 1 - 1 / 30, 1, 30)).toBe(1)
+    expect(popScale(tail, 0, 2, 30)).toBe(1)
+  })
+
+  it('preserves the eased trajectory across chained splits and trims', () => {
+    const doc = animatedDoc()
+    const [source] = videoClips(doc)
+    const first = splitClip(doc, 'c1', 2)
+    const [, firstTail] = videoClips(first)
+    const second = splitClip(first, firstTail.id, 3)
+    const [p1, p2, p3] = videoClips(second)
+    expect(sampleClipProps(p1, 0).x).toBe(0)
+    expect(sampleClipProps(p2, 0).x).toBe(25)
+    expect(sampleClipProps(p3, 0).x).toBeCloseTo(56.25, 4)
+    expect(sampleClipProps(p2, 0.5).x).toBeCloseTo(sampleClipProps(source, 2.5).x, 2)
+    const [trimmed] = videoClips(trimClip(doc, 'c1', 'in', 2))
+    expect(sampleClipProps(trimmed, 1).x).toBeCloseTo(56.25, 4)
+  })
+
+  it('discards removed outer transitions and samples both cuts on the original curve', () => {
+    const doc = animatedDoc(0.5, 'ease-in-out')
+    const [source] = videoClips(doc)
+    const [piece] = videoClips(removeTimeRanges(doc, [{ start: 0, end: 1 }, { start: 3, end: 4 }]))
+    expectWindow(piece, source, 1, 3)
+    expect(sampleClipProps(piece, 0.5).x).toBeCloseTo(sampleClipProps(source, 1.5).x, 1)
+    expect(sampleClipProps(piece, 1.5).x).toBeCloseTo(sampleClipProps(source, 2.5).x, 1)
+    expect(piece.transitionIn).toBeUndefined()
+    expect(piece.transitionOut).toBeUndefined()
+  })
+})
 
 describe('temporal edit regressions', () => {
   it('reports the binding source, minimum duration and linked track constraints', () => {
@@ -169,6 +281,7 @@ describe('temporal edit regressions', () => {
       outPoint: 4,
       keyframes: [0, 2, 4].map((t) => ({ t, x: t * 10, y: 0, scale: 1, rotation: 0, opacity: 1 })),
       volumeKeyframes: [{ t: 0, value: 0 }, { t: 4, value: 1 }],
+      imageEffect: { type: 'grayscale', intensityKeyframes: [{ t: 0, value: 0 }, { t: 4, value: 1 }] },
       transitionIn: { type: 'fade', duration: 1 },
       transitionOut: { type: 'fade', duration: 1 }
     })
@@ -178,6 +291,8 @@ describe('temporal edit regressions', () => {
     expect(tail.keyframes?.map(({ t, x }) => [t, x])).toEqual([[0, 20], [1, 40]])
     expect(head.volumeKeyframes).toEqual([{ t: 0, value: 0 }, { t: 4, value: 0.5 }])
     expect(tail.volumeKeyframes).toEqual([{ t: 0, value: 0.5 }, { t: 1, value: 1 }])
+    expect(head.imageEffect?.intensityKeyframes).toEqual(head.volumeKeyframes)
+    expect(tail.imageEffect?.intensityKeyframes).toEqual(tail.volumeKeyframes)
     expect(head.transitionIn?.duration).toBe(2)
     expect(head.transitionOut).toBeUndefined()
     expect(tail.transitionIn).toBeUndefined()

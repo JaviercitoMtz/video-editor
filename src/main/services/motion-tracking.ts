@@ -1,7 +1,7 @@
 import { boundsOf } from '@shared/document/motion-path'
 import { trackingTarget, trackingWindow, type MotionAnalysis, type TrackingRequest, type TrackingSample } from '@shared/document/motion-tracking'
 import { projectSequenceView } from '@shared/document/ops'
-import type { ProjectDocument } from '@shared/types/document'
+import type { ProjectDocument, VideoClip } from '@shared/types/document'
 import { sampleProgram } from '../ffmpeg/program-samples'
 import { analysisQueue } from './resources'
 import { SubjectTracker } from './subject-tracker'
@@ -15,12 +15,27 @@ export async function analyzeMotion(
     onProgress?: (fraction: number) => void
   }
 ): Promise<MotionAnalysis> {
-  const target = trackingTarget(doc, request.clipId, sequenceId)
+  const target = trackingTarget(doc, request.clipId, sequenceId, request.mode)
   if ('error' in target) throw new Error(target.error)
   const window = trackingWindow(target, request, doc.canvas.fps)
   if ('error' in window) throw new Error(window.error)
   if (!options.frameOnly && window.first === window.last) throw new Error('Elige un tramo con al menos dos cuadros.')
-  const view = projectSequenceView(doc, sequenceId)
+  let view = projectSequenceView(doc, sequenceId)
+  let offset = 0
+  if (target.kind === 'reframe') {
+    // A single untransformed take, independent of canvas, overlays and FX.
+    // Drop whole frames of leading black while preserving the subframe phase.
+    const { id, start, assetId, inPoint, outPoint, speed } = target.clip
+    const { fps } = doc.canvas
+    offset = Math.floor(start * fps)
+    const clip: VideoClip = { id, start: start - offset / fps, assetId, inPoint, outPoint, speed, muted: true }
+    target.clip = clip
+    const even = (n: number) => Math.max(2, Math.round(n / 2) * 2)
+    view = {
+      ...doc, canvas: { width: even(target.asset.width!), height: even(target.asset.height!), fps },
+      assets: [target.asset], tracks: [{ kind: 'video', id: 'source', clips: [clip] }]
+    }
+  }
   return analysisQueue.run(async () => {
     options.signal.throwIfAborted()
     const analysis: MotionAnalysis = { points: [], confidence: 1 }
@@ -33,7 +48,7 @@ export async function analyzeMotion(
     options.signal.addEventListener('abort', abort, { once: true })
     try {
       const last = options.frameOnly ? window.first : window.last
-      await sampleProgram(view, target, window.first, last, (frame, index, count) => {
+      await sampleProgram(view, target, window.first - offset, last - offset, (frame, index, count) => {
         if (tracker) {
           const result = tracker.next(frame)
           if (!result) {

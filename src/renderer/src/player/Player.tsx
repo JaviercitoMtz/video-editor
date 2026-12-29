@@ -5,17 +5,35 @@ import { PlaybackController } from './PlaybackController'
 import { CanvasOverlay } from './CanvasOverlay'
 import { ignoreEditorShortcut } from '@renderer/app/keyboard'
 import { SubtitlePreview } from './SubtitlePreview'
+import { bindFramePreview, capturePreview, type SubtitleCapture } from './frame-capture'
+import { SAFE_ZONE_OPTIONS, readSafeZonePreset, writeSafeZonePreset, type SafeZonePreset } from './SafeZones'
+import { EditorConflict } from '@renderer/store/document-target'
 import { Button, IconButton, Tooltip, controlClass } from '@renderer/ui'
 import { ReferencePreview } from './ReferencePreview'
 import { openReferencePreview, REFERENCE_PREVIEW_EVENT } from './reference-preview-events'
 import {
+  IconAviso,
+  IconCorrecto,
   IconCuadroAnterior,
   IconCuadroSiguiente,
+  IconError,
+  IconImagen,
   IconIrAlFinal,
   IconIrAlInicio,
   IconPausa,
   IconReproducir
 } from '@renderer/ui/icons'
+
+const APPROXIMATION_LABELS: Record<string, string> = {
+  'lut-3d': 'LUT 3D',
+  stabilization: 'estabilización',
+  'color-adjustments': 'ajustes de color',
+  'color-bypass': 'color omitido',
+  'proxy-video': 'video proxy',
+  'basic-text-and-ass-animations': 'animaciones de subtítulos'
+}
+
+type CoverNotice = { tone: 'ok' | 'warn' | 'danger'; text: string }
 
 function formatTime(t: number): string {
   const m = Math.floor(t / 60)
@@ -33,9 +51,16 @@ function PlayheadTime() {
 export function Player() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const controllerRef = useRef<PlaybackController | null>(null)
+  const subtitleCapture = useRef<SubtitleCapture | null>(null)
+  const missingLut = useRef(false)
   const [subtitlePreviewReady, setSubtitlePreviewReady] = useState(false)
   const [reference, setReference] = useState(false)
   const [lutMissing, setLutMissing] = useState(false)
+  const [safeZone, setSafeZone] = useState<SafeZonePreset>(() => readSafeZonePreset())
+  const [savingCover, setSavingCover] = useState(false)
+  const [coverNotice, setCoverNotice] = useState<CoverNotice | null>(null)
+  const coverTimer = useRef<number | null>(null)
+  const mountedRef = useRef(true)
   const showingReference = useRef(false)
   const [, refreshSources] = useState(0)
 
@@ -58,7 +83,7 @@ export function Player() {
     const controller = new PlaybackController({
       onAdvance: (t) => { advancing = true; useEditorStore.getState().setPlayhead(t); advancing = false },
       onEnded: () => useEditorStore.getState().setPlaying(false),
-      onLutMissing: setLutMissing,
+      onLutMissing: missing => { missingLut.current = missing; setLutMissing(missing) },
       onSourceReady: () => refreshSources((count) => count + 1)
     })
     if (canvasRef.current) controller.attach(canvasRef.current)
@@ -116,6 +141,82 @@ export function Player() {
   }, [colorBypassClipId])
 
   useEffect(() => {
+    const controller = controllerRef.current
+    const canvas = canvasRef.current
+    if (!controller || !canvas) return
+    return bindFramePreview({
+      doc, activeSequenceId, viewDoc, controller, canvas,
+      subtitles: () => subtitleCapture.current,
+      lutMissing: () => missingLut.current,
+      showingReference: () => showingReference.current
+    })
+  }, [doc, activeSequenceId, viewDoc])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (coverTimer.current !== null) window.clearTimeout(coverTimer.current)
+    }
+  }, [])
+
+  const showCoverNotice = (tone: CoverNotice['tone'], text: string): void => {
+    if (!mountedRef.current) return
+    if (coverTimer.current !== null) window.clearTimeout(coverTimer.current)
+    setCoverNotice({ tone, text })
+    coverTimer.current = window.setTimeout(() => {
+      if (mountedRef.current) setCoverNotice(null)
+    }, tone === 'ok' ? 6000 : 9000)
+  }
+
+  const handleSaveCover = async (): Promise<void> => {
+    if (savingCover || !duration) return
+    if (coverTimer.current !== null) {
+      window.clearTimeout(coverTimer.current)
+      coverTimer.current = null
+    }
+    setCoverNotice(null)
+    if (!window.api?.savePng) {
+      showCoverNotice('danger', 'Abre el editor de escritorio para guardar la portada PNG.')
+      return
+    }
+    setSavingCover(true)
+    try {
+      const state = useEditorStore.getState()
+      if (state.isPlaying) {
+        controllerRef.current?.pause()
+        state.setPlaying(false)
+      }
+      const current = useEditorStore.getState()
+      const captured = await capturePreview({
+        kind: 'frame',
+        t: current.playhead,
+        maxWidth: Math.max(1, current.doc.canvas.width)
+      })
+      const baseName = (current.doc.name || 'portada').trim()
+      const stamp = formatTime(current.playhead).replace(/[:.]/g, '-')
+      const saved = await window.api.savePng(captured.base64, `${baseName}-portada-${stamp}`)
+      if ('ok' in saved && saved.ok) {
+        const fileName = saved.path.split(/[\\/]/).pop() || 'portada.png'
+        if (captured.approximations.length > 0) {
+          const notes = captured.approximations.map((key) => APPROXIMATION_LABELS[key] ?? key).join(', ')
+          showCoverNotice('warn', `Portada guardada (${fileName}) · Aproximación del visor: ${notes}.`)
+        } else {
+          showCoverNotice('ok', `Portada guardada (${fileName}).`)
+        }
+      }
+    } catch (error) {
+      if (error instanceof EditorConflict) {
+        showCoverNotice('danger', 'El visor cambió durante la captura. Inténtalo de nuevo.')
+      } else {
+        showCoverNotice('danger', 'No se pudo guardar la portada PNG.')
+      }
+    } finally {
+      if (mountedRef.current) setSavingCover(false)
+    }
+  }
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (ignoreEditorShortcut(e)) return
       if (e.code === 'Space') {
@@ -137,8 +238,8 @@ export function Player() {
           aria-label="Imagen del programa"
           className="max-h-full max-w-full bg-black shadow-2xl shadow-black/60 ring-1 ring-white/5"
         />
-        <SubtitlePreview doc={viewDoc} baseCanvasRef={canvasRef} onReadyChange={setSubtitlePreviewReady} />
-        <CanvasOverlay canvasRef={canvasRef} viewDoc={viewDoc}
+        <SubtitlePreview doc={viewDoc} baseCanvasRef={canvasRef} captureRef={subtitleCapture} onReadyChange={setSubtitlePreviewReady} />
+        <CanvasOverlay canvasRef={canvasRef} viewDoc={viewDoc} safeZone={safeZone}
           getVideoFrame={(clip, asset) => controllerRef.current?.getVideoFrame(clip, asset, canvas)} />
         {lutMissing && <span role="status" className="pointer-events-none absolute left-1 top-1 z-20 rounded bg-bg0/95 px-2 py-1 text-label text-warn">
           Visor sin LUT · Usa Probar MP4
@@ -225,11 +326,50 @@ export function Player() {
               ))}
             </select>
           </Tooltip>
+          <Tooltip content="Guías de zonas seguras (no se exportan)">
+            <select
+              aria-label="Zonas seguras"
+              className={controlClass('sm', 'w-auto max-w-[132px]')}
+              value={safeZone}
+              onChange={(e) => {
+                const next = e.target.value as SafeZonePreset
+                setSafeZone(next)
+                writeSafeZonePreset(next)
+              }}
+            >
+              {SAFE_ZONE_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+          </Tooltip>
+          <Button
+            size="sm"
+            icon={IconImagen}
+            disabled={!duration || savingCover}
+            disabledReason={!duration ? 'Añade un clip a la secuencia' : 'Guardando portada…'}
+            tooltip="Guardar el fotograma actual como portada PNG"
+            aria-busy={savingCover || undefined}
+            onClick={() => void handleSaveCover()}
+          >
+            {savingCover ? 'Guardando…' : 'Portada PNG'}
+          </Button>
           <Button size="sm" disabled={!duration} disabledReason="Añade un clip a la secuencia"
             tooltip="Ver y escuchar el MP4 entre I y O (hasta 15 s) o alrededor del cabezal (6 s)"
             onClick={openReferencePreview}>Probar MP4</Button>
         </div>
       </div>
+      {coverNotice && (
+        <div
+          role={coverNotice.tone === 'danger' ? 'alert' : 'status'}
+          aria-live="polite"
+          className="flex max-w-full shrink-0 items-center gap-1.5 rounded-md border border-line2 bg-bg2 px-2.5 py-1 text-label text-tx1"
+        >
+          {coverNotice.tone === 'ok' && <IconCorrecto size={14} aria-hidden="true" className="shrink-0 text-ok" />}
+          {coverNotice.tone === 'warn' && <IconAviso size={14} aria-hidden="true" className="shrink-0 text-warn" />}
+          {coverNotice.tone === 'danger' && <IconError size={14} aria-hidden="true" className="shrink-0 text-danger" />}
+          <span className="min-w-0 break-words">{coverNotice.text}</span>
+        </div>
+      )}
     </div>
   )
 }

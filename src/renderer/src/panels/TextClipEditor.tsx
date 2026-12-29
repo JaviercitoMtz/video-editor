@@ -314,8 +314,8 @@ export function AnimacionTab({ clip, locked }: TextTabProps) {
         {showOutNote && <PreviewNote id={outNote}>La vista previa básica es aproximada. El MP4 usa el escalado ASS.</PreviewNote>}
       </Section>
 
-      <Section title="Posición" icon={IconMovimiento}>
-        <TextMotionControls clip={clip} />
+      <Section title="Fotogramas clave de texto" icon={IconMovimiento}>
+        <TextMotionControls clip={clip} locked={locked} />
         <Slider label="Posición X" value={s.x} min={0} max={1} step={0.01} display={`${Math.round(s.x * 100)} %`} onChange={(x) => setStyle({ x })} />
         <Slider label="Posición Y" value={s.y} min={0} max={1} step={0.01} display={`${Math.round(s.y * 100)} %`} onChange={(y) => setStyle({ y })} />
       </Section>

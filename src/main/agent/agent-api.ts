@@ -13,7 +13,7 @@ import { probe, detectSilences, ensureWhooshSfx } from '../services/media'
 import { readReelFolder } from '../services/reel-import'
 import { isReelRegeneration, regenerateReel } from '@shared/reel/regenerate'
 import { allowPath, isPathAllowed } from '../media-access'
-import { runExport } from '../ffmpeg/runner'
+import { runExport, validatedExportRange } from '../ffmpeg/runner'
 import type { ExportSettings } from '../ffmpeg/compile'
 import {
   clipSpeed,
@@ -27,7 +27,7 @@ import {
 } from '@shared/document/ops'
 import type { ProjectDocument, VideoClip, AudioClip, DocumentTarget } from '@shared/types/document'
 import { sameDocumentTarget } from '@shared/document/document-target'
-import { COMMAND_CATALOG, MAX_COMMANDS } from '@shared/agent/commands'
+import { COMMAND_CATALOG, MAX_COMMANDS, PREVIEW_CAPTURE, captureRequest, type CapturedPng } from '@shared/agent/commands'
 import { serializeSubtitles, subtitleClips, SubtitleFileError } from '@shared/subtitles/files'
 import { cutTranscriptRange, transcriptUnits } from '@shared/subtitles/transcript-editing'
 import { agentTranscriptRange, blockedTranscriptCut } from '@shared/agent/transcript'
@@ -135,6 +135,7 @@ function clipMap(doc: ProjectDocument): Map<string, { start: number; end: number
 }
 
 function documentDiff(before: ProjectDocument, after: ProjectDocument): Record<string, unknown> {
+  const trackStates = (doc: ProjectDocument) => doc.tracks.map(({ clips: _clips, ...state }) => state)
   const a = clipMap(before)
   const b = clipMap(after)
   const added = [...b.keys()].filter((id) => !a.has(id))
@@ -157,6 +158,8 @@ function documentDiff(before: ProjectDocument, after: ProjectDocument): Record<s
     clipsAdded: added,
     clipsRemoved: removed,
     clipsChanged: changed,
+    markersChanged: JSON.stringify(before.markers ?? []) !== JSON.stringify(after.markers ?? []),
+    trackStatesChanged: JSON.stringify(trackStates(before)) !== JSON.stringify(trackStates(after)),
     canvasChanged: JSON.stringify(before.canvas) !== JSON.stringify(after.canvas),
     projectNameChanged: before.name !== after.name,
     assetsChanged: after.assets.filter(asset => { const previous = before.assets.find(a => a.id === asset.id); return previous && JSON.stringify(previous) !== JSON.stringify(asset) }).map(asset => asset.id),
@@ -464,6 +467,10 @@ const getState = (): Promise<EditorState> => callRenderer<EditorState>('getDoc')
 
 async function jobSnapshot(type: string, payload: Record<string, unknown>, ui: boolean): Promise<EditorState | undefined> {
   if (!['trackMotion', 'syncMulticam', 'transcribe', 'removeSilences', 'autoSubtitles', 'renderPreview'].includes(type)) return
+  return checkedSnapshot(type, payload, ui)
+}
+
+async function checkedSnapshot(type: string, payload: Record<string, unknown>, ui: boolean): Promise<EditorState> {
   const state = await getState()
   checkSequence(type, payload.expectedSequenceId, state.target.sequenceId, ui)
   if (payload.expectedRevision !== undefined) {
@@ -471,6 +478,63 @@ async function jobSnapshot(type: string, payload: Record<string, unknown>, ui: b
     if (payload.expectedRevision !== current) throw revisionConflict(type, payload.expectedRevision, current, ui)
   }
   return state
+}
+
+// Resolve the view before accepting a queued export. A later sequence change
+// must not change what the worker renders.
+async function prepareExport(
+  payload: Record<string, unknown>,
+  field: string,
+  ui: boolean,
+  deferPathCheck = false
+) {
+  const path = payload.path
+  const checkPath = (): string => {
+    if (!deferPathCheck) {
+      if (typeof path !== 'string' || !isAbsolute(path)) {
+        throw invalidField(`${field}.path`, 'an absolute file path', path)
+      }
+      if (extname(path).toLowerCase() !== '.mp4') {
+        throw invalidField(`${field}.path`, 'an absolute .mp4 file path', path)
+      }
+      return path
+    }
+    if (typeof path !== 'string' || !isAbsolute(path) || extname(path).toLowerCase() !== '.mp4') {
+      throw invalidField(`${field}.path`, 'an absolute .mp4 file path', path)
+    }
+    return path
+  }
+  if (!deferPathCheck) checkPath()
+  const range = validatedExportRange(payload.range, `${field}.range`)
+  const scope = payload.scope === undefined ? (payload.sequenceId === undefined ? 'active' : 'sequence') : payload.scope
+  if (scope !== 'active' && scope !== 'main' && scope !== 'sequence') {
+    throw invalidField(`${field}.scope`, 'active, main or sequence', scope)
+  }
+  if (scope !== 'sequence' && payload.sequenceId !== undefined) {
+    throw invalidField(`${field}.sequenceId`, 'absent unless scope is sequence', payload.sequenceId)
+  }
+  const state = await checkedSnapshot(field, payload, ui)
+  const sequenceId = scope === 'main' ? null : scope === 'active' ? state.target.sequenceId : payload.sequenceId
+  if ((scope === 'sequence' || sequenceId !== null) && (typeof sequenceId !== 'string' || !sequenceId ||
+      !state.doc.sequences?.some(sequence => sequence.id === sequenceId))) {
+    throw invalidField(`${field}.sequenceId`, 'an existing sequence ID', sequenceId)
+  }
+  const doc = projectSequenceView(state.doc, sequenceId)
+  const duration = projectDuration(doc)
+  if (range && (range.start >= duration || range.end > duration + 1e-6)) {
+    throw invalidField(`${field}.range.end`, `at most the selected timeline duration (${duration} seconds)`, range.end)
+  }
+  const settings = payload.settings as ExportSettings | undefined
+  return async (context?: AgentJobContext) => {
+    const outPath = checkPath()
+    await exportForAgent(
+      doc, outPath,
+      (fraction, update) => context?.report(fraction, update?.detail ?? `Exporting ${Math.round(fraction * 100)}%`),
+      context?.signal, context ? { masterLimiter: true, ...settings } : settings, range
+    )
+    allowPath(outPath)
+    return { ok: true, path: outPath }
+  }
 }
 
 async function exportForAgent(...args: Parameters<typeof runExport>): Promise<void> {
@@ -678,22 +742,6 @@ async function runAgentJob(
       const result = await removeSilences(payload as Parameters<typeof removeSilences>[0], dispatched, context)
       context.report(1, 'Silence removal complete')
       return result
-    }
-    case 'export': {
-      const outPath = payload.path
-      if (typeof outPath !== 'string' || !isAbsolute(outPath) || extname(outPath).toLowerCase() !== '.mp4') {
-        throw invalidField('export.payload.path', 'an absolute .mp4 file path', outPath)
-      }
-      const state = await getState()
-      await exportForAgent(
-        state.doc,
-        outPath,
-        (fraction, update) => context.report(fraction, update?.detail ?? `Exporting ${Math.round(fraction * 100)}%`),
-        context.signal,
-        { masterLimiter: true, ...(payload.settings as ExportSettings | undefined) }
-      )
-      allowPath(outPath)
-      return { ok: true, path: outPath }
     }
     case 'analyze': {
       const state = await getState()
@@ -956,6 +1004,34 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(json)
 }
 
+class RawPreview {
+  constructor(readonly png: CapturedPng) {}
+}
+
+async function capturePreview(url: URL, body: Record<string, unknown>) {
+  const frame = url.pathname === '/frame'
+  const input = frame ? {} as Record<string, unknown> : body
+  const allowed = frame ? ['t', 'maxWidth', 'format'] : ['times', 'cuts', 'maxFrames', 'columns', 'thumbWidth']
+  for (const key of frame ? url.searchParams.keys() : Object.keys(input)) {
+    if (!allowed.includes(key)) throw invalidField(url.pathname, 'only ' + allowed.join(', '), key)
+    if (!frame) continue
+    const values = url.searchParams.getAll(key)
+    if (values.length !== 1) throw invalidField('frame.' + key, 'a single value', values)
+    const value = values[0]
+    input[key] = key === 'format' || !/^-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value) ? value : Number(value)
+  }
+  const format = input.format ?? 'json'
+  if (format !== 'json' && format !== 'png') throw invalidField('frame.format', 'json or png', format)
+  const request = captureRequest(frame ? 'frame' : 'contactSheet', input)
+  const { doc, target } = await getState()
+  const png = await callRenderer<CapturedPng>('capturePreview', { request, expectedTarget: target }, 65000)
+  if (format === 'png') return new RawPreview(png)
+  return {
+    ok: true, ...png, mimeType: 'image/png', dataUrl: 'data:image/png;base64,' + png.base64,
+    activeSequenceId: target.sequenceId, revision: revisionOf(doc)
+  }
+}
+
 async function route(
   method: string,
   url: URL,
@@ -976,6 +1052,7 @@ async function route(
   if (method === 'GET' && path === '/capabilities') {
     return {
       apiVersion: 2,
+      preview: PREVIEW_CAPTURE,
       commands: {
         transactionalBatch: true,
         dryRun: true,
@@ -1044,6 +1121,9 @@ async function route(
     }
   }
   if (method === 'GET' && path === '/doc') return stateWithRevision(await getState())
+  if ((method === 'GET' && path === '/frame') || (method === 'POST' && path === '/contact-sheet')) {
+    return capturePreview(url, body)
+  }
   if (method === 'GET' && path === '/transcript') {
     const { doc, target } = await getState()
     const units = transcriptUnits(doc, target.sequenceId)
@@ -1071,10 +1151,11 @@ async function route(
     }
   }
   if (method === 'POST' && (path === '/command' || path === '/command/preview')) {
+    const controls = COMMAND_CATALOG.batch.fields.filter(name => name !== 'commands')
     const commands = Array.isArray(body.commands)
       ? body.commands
       : typeof body.op === 'string'
-        ? [body]
+        ? [Object.fromEntries(Object.entries(body).filter(([key]) => !controls.some(name => name === key)))]
         : []
     if (commands.length === 0 || commands.length > MAX_COMMANDS) {
       throw invalidField('command.commands', `an array of 1 to ${MAX_COMMANDS} commands or a single command object with op`, body.commands ?? commands)
@@ -1092,7 +1173,6 @@ async function route(
       throw invalidField(`commands[${invalidCommand}].op`, 'a command name string', command.op)
     }
     if (Array.isArray(body.commands)) {
-      const controls = COMMAND_CATALOG.batch.fields.filter(name => name !== 'commands')
       for (const [index, item] of commands.entries()) {
         const nested = controls.find(name => Object.hasOwn(item, name))
         if (nested) throw invalidField(`commands[${index}].${nested}`, 'a request-level field outside commands', item[nested])
@@ -1269,6 +1349,7 @@ async function route(
     const payload = typeof body.payload === 'object' && body.payload !== null && !Array.isArray(body.payload)
       ? body.payload as Record<string, unknown>
       : {}
+    if (type === 'export') return { job: jobs.create(type, await prepareExport(payload, 'export.payload', ui, true)) }
     const dispatched = await jobSnapshot(type, payload, ui)
     const job = jobs.create(type, context => runAgentJob(type, payload, context, dispatched, ui))
     return { job }
@@ -1612,13 +1693,8 @@ async function route(
     return { asset, doc: state.doc, duration: state.duration, commandResults: state.commandResults }
   }
   if (method === 'POST' && path === '/export') {
-    const outPath = body.path
-    if (typeof outPath !== 'string' || !isAbsolute(outPath)) throw invalidField(`${path}.path`, 'an absolute file path', outPath)
-    if (extname(outPath).toLowerCase() !== '.mp4') throw invalidField(`${path}.path`, 'an absolute .mp4 file path', outPath)
-    const state = await getState()
-    await exportForAgent(state.doc, outPath, () => undefined, undefined, body.settings as ExportSettings)
-    allowPath(outPath)
-    return { ok: true, path: outPath }
+    const render = await prepareExport(body, path, ui)
+    return render()
   }
   // Whisper runs in the renderer (WASM) and the first call downloads the
   // model — allow up to 10 minutes before declaring the editor unresponsive.
@@ -1750,6 +1826,15 @@ export function startAgentApi(): void {
         }
         const body = req.method === 'POST' ? await readJson(req) : {}
         const result = await route(req.method ?? 'GET', url, body)
+        if (result instanceof RawPreview) {
+          const { base64, approximations } = result.png
+          res.writeHead(200, {
+            'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+            ...(approximations.length ? { 'X-Preview-Approximations': approximations.join(', ') } : {})
+          })
+          res.end(Buffer.from(base64, 'base64'))
+          return
+        }
         send(res, 200, result)
       } catch (e) {
         if (e instanceof AgentApiError) {

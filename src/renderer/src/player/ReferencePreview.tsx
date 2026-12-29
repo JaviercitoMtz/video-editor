@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { projectDuration, projectSequenceView, type TimeRange } from '@shared/document/ops'
 import { exportSize } from '@shared/export-size'
-import { referenceChoices } from '@shared/types/reference-preview'
+import { referenceChoices, referenceProgramLoudness } from '@shared/types/reference-preview'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { Button, Dialog } from '@renderer/ui'
 import { IconPausa, IconReproducir } from '@renderer/ui/icons'
@@ -21,7 +21,7 @@ function snapshot() {
   try { saved = JSON.parse(localStorage.getItem('editor.exportSettings') ?? 'null') } catch { /* defaults */ }
   const choices = referenceChoices(saved)
   const size = exportSize(doc.canvas, choices.scalePercent)
-  return { ...interval, state, doc, choices, size, fps: choices.fps || doc.canvas.fps }
+  return { ...interval, state, doc, choices, programLoudness: referenceProgramLoudness(saved), size, fps: choices.fps || doc.canvas.fps }
 }
 
 // A quick close/reopen waits for the old FFmpeg process and its cleanup.
@@ -74,7 +74,7 @@ export function ReferencePreview({ onClose }: { onClose: () => void }) {
       if (!window.api?.renderReference) return fail('Abre el editor de escritorio para preparar la prueba.')
       running = true
       try {
-        const result = await window.api.renderReference(doc, { id, choices, range })
+        const result = await window.api.renderReference(doc, { id, choices, range, programLoudness: target.programLoudness })
         if (disposed) return
         if ('error' in result) return fail(result.error)
         if ('canceled' in result) return fail('Se canceló la prueba.')

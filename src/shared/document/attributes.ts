@@ -8,7 +8,7 @@ export interface AttributeSource {
   trackKind: TrackKind
 }
 
-type Fields = Pick<VideoClip, 'adjust' | 'crop' | 'transform' | 'opacity' | 'keyframes' | 'effect' | 'audio' | 'volume' | 'volumeKeyframes'> &
+type Fields = Pick<VideoClip, 'adjust' | 'crop' | 'transform' | 'opacity' | 'keyframes' | 'effect' | 'imageEffect' | 'audio' | 'volume' | 'volumeKeyframes'> &
   Partial<Pick<TextClip, 'style' | 'animIn' | 'animOut' | 'animInDuration' | 'animOutDuration' | 'motionPath'>>
 
 interface Definition {
@@ -26,6 +26,7 @@ export const ATTRIBUTE_GROUPS = [
   { id: 'crop', kinds: ['video'], fields: ['crop'], name: 'Encuadre', description: 'Rectángulo de recorte de la fuente.' },
   { id: 'transform', kinds: ['video'], fields: ['transform', 'opacity', 'keyframes'], name: 'Transformación y opacidad', description: 'Posición, escala, giro, opacidad y fotogramas clave.' },
   { id: 'motion', kinds: ['video'], fields: ['effect'], name: 'Movimiento del clip', description: 'Efecto de movimiento y puntos de intensidad.' },
+  { id: 'imageEffect', kinds: ['video'], fields: ['imageEffect'], name: 'Efecto de imagen', description: 'Efecto visual aplicado directamente al clip.' },
   { id: 'audio', kinds: ['audio', 'video'], fields: ['audio'], name: 'Procesamiento de audio', description: 'Paneo, ecualización, compresión, ruido y normalización.' },
   { id: 'volume', kinds: ['audio', 'video'], fields: ['volume', 'volumeKeyframes'], name: 'Volumen', description: 'Ganancia y puntos de volumen. Conserva silenciamiento y fundidos.' },
   { id: 'style', kinds: ['text'], fields: ['style'], name: 'Estilo y posición', description: 'Fuente, colores, contorno, sombra y ubicación.' },
@@ -80,6 +81,9 @@ function pasteFields(source: AnyClip, target: AnyClip, fields: ReadonlySet<keyof
   if (fields.has('volumeKeyframes') && values.volumeKeyframes) next.volumeKeyframes = retime(values.volumeKeyframes, source, target)
   if (fields.has('effect') && values.effect?.intensityKeyframes) {
     next.effect = { ...values.effect, intensityKeyframes: retime(values.effect.intensityKeyframes, source, target) }
+  }
+  if (fields.has('imageEffect') && values.imageEffect?.intensityKeyframes) {
+    next.imageEffect = { ...values.imageEffect, intensityKeyframes: retime(values.imageEffect.intensityKeyframes, source, target) }
   }
   return [...fields].some(key => JSON.stringify(next[key]) !== JSON.stringify((target as Fields)[key])) ? next as AnyClip : target
 }

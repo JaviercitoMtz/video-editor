@@ -1,3 +1,4 @@
+import { popScale } from '@shared/document/clip-pop'
 import { wrapText, DEFAULT_TEXT_MAX_WIDTH } from '@shared/subtitles/wrap'
 import { cssTextFont, displayText } from '@shared/subtitles/text-style'
 import type { Asset, CanvasSpec, ProjectDocument, TextClip, VideoClip, VideoTrack } from '@shared/types/document'
@@ -48,8 +49,9 @@ export function visibleVideoLayers(doc: ProjectDocument, assets: ReadonlyMap<str
   return layers
 }
 
-export function videoLayerGeometry(clip: VideoClip, playhead: number, canvas: Pick<CanvasSpec, 'width' | 'height'>, sourceWidth: number, sourceHeight: number) {
+export function videoLayerGeometry(clip: VideoClip, playhead: number, canvas: Pick<CanvasSpec, 'width' | 'height'> & { fps?: number }, sourceWidth: number, sourceHeight: number) {
   const props = sampleClipProps(clip, playhead - clip.start)
+  props.scale *= popScale(clip, playhead - clip.start, clipTimelineDuration(clip), canvas.fps ?? 30)
   if (clip.effect) {
     const effect = sampleEffect(clip.effect, playhead - clip.start, clipTimelineDuration(clip), canvas.height)
     props.x += effect.dx

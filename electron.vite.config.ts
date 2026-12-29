@@ -19,8 +19,10 @@ export default defineConfig({
     root: 'src/renderer',
     // Transformers.js creates nested ONNX runtime workers; keep it out of
     // dependency pre-bundling so first-run transcription/diarization can load.
+    // Keep jassub pre-bundled so its CommonJS deps (throughput, rvfc-polyfill)
+    // work in Vite dev; SubtitlePreview passes worker/wasm URLs explicitly.
     optimizeDeps: {
-      exclude: ['@huggingface/transformers', 'jassub']
+      exclude: ['@huggingface/transformers']
     },
     resolve: {
       alias: {

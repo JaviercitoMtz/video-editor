@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { referenceInterval } from './reference-preview-events'
 import { parseCube } from './preview-lut'
-import { referenceChoices } from '@shared/types/reference-preview'
+import { referenceChoices, referenceProgramLoudness } from '@shared/types/reference-preview'
 
 it('keeps absolute montage seconds and clamps at either edge or a shorter sequence', () => {
   expect(referenceInterval(100, 40, null, null).range).toEqual({ start: 37, end: 43 })
@@ -17,6 +17,15 @@ it('reads only the supported export controls', () => {
     resourceMode: {}, masterLimiter: false, path: 'bad' })).toEqual({
     encoder: 'software', quality: 'high', scalePercent: 100, fps: 0, resourceMode: 'balanced', masterLimiter: false
   })
+})
+
+it('uses the saved loudness target only when leveling is enabled', () => {
+  expect(referenceProgramLoudness(null)).toBeUndefined()
+  expect(referenceProgramLoudness({ programLoudness: false, targetI: -16 })).toBeUndefined()
+  expect(referenceProgramLoudness({ programLoudness: 'true' })).toBeUndefined()
+  expect(referenceProgramLoudness({ programLoudness: true, targetI: -16 })).toEqual({ targetI: -16 })
+  expect(referenceProgramLoudness({ programLoudness: true, targetI: -14 })).toEqual({ targetI: -14 })
+  expect(referenceProgramLoudness({ programLoudness: true, targetI: 50 })).toEqual({ targetI: -14 })
 })
 
 it('accepts a regular red-fastest RGB cube, declines malformed or unsupported fast previews', () => {

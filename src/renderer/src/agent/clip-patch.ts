@@ -8,7 +8,7 @@ import { mergeTextStyle } from '@shared/subtitles/text-style'
 const relations = ['groupId', 'linkId', 'sequenceId', 'speedRampId', 'speedRampStep', 'speedRampTotal']
 const media = ['inPoint', 'outPoint', 'volume', 'muted', 'speed', 'audio', 'volumeKeyframes', 'multicam']
 const clipFields: Record<TrackKind, string[]> = {
-  video: [...media, 'opacity', 'transform', 'adjust', 'stabilization', 'keyframes', 'effect', 'transitionIn', 'transitionOut', 'crop', 'color'],
+  video: [...media, 'opacity', 'transform', 'adjust', 'stabilization', 'keyframes', 'effect', 'imageEffect', 'transitionIn', 'transitionOut', 'crop', 'color'],
   audio: [...media, 'fadeIn', 'fadeOut'],
   text: ['end', 'text', 'style', 'animIn', 'animOut', 'animInDuration', 'animOutDuration', 'source', 'speaker', 'karaoke', 'words', 'motionPath'],
   effect: ['end', 'effect']

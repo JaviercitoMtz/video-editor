@@ -1,5 +1,6 @@
 import type {
-  AnyClip, Asset, ClipEffect, ProjectDocument, SubtitleWord, TextAnimIn, TextAnimOut, TextMotionPoint, TextSource, TextStyle, TrackKind
+  AnyClip, Asset, ClipEffect, ProjectDocument, SubtitleWord, TextAnimIn, TextAnimOut, TextMotionPoint, TextSource, TextStyle,
+  TimelineMarker, TrackKind, TrackState
 } from '../types/document'
 import type { TimeRange } from '../document/ops'
 import { defaultEffectIntensity, EFFECTS } from '../document/effects'
@@ -10,6 +11,71 @@ import { transcriptCutMessages } from '../subtitles/transcript-editing'
 import { MAX_TRACKING_SECONDS, TRACKING_PLACEMENTS } from '../document/motion-tracking'
 import { MAX_SYNC_CAMERAS, SYNC_SECONDS } from '../types/multicam-sync'
 import { MAX_SUBTITLE_CHARS, MAX_SUBTITLE_CUES, type SubtitleFormat } from '../subtitles/files'
+import { invalidField } from '../document/validation-issue'
+
+export const PREVIEW_CAPTURE = {
+  frame: {
+    method: 'GET', endpoint: '/frame', formats: ['json', 'png'], timeDefault: 'playhead',
+    maxWidth: { min: 320, max: 1920, default: 1280 }
+  },
+  contactSheet: {
+    method: 'POST', endpoint: '/contact-sheet', sampling: ['times', 'cuts'],
+    maxFrames: { min: 1, max: 24, default: 9 },
+    columns: { min: 1, max: 6, default: 3 },
+    thumbWidth: { min: 96, max: 640, default: 320 }
+  }
+} as const
+
+export type CaptureRequest =
+  | { kind: 'frame'; t?: number; maxWidth: number }
+  | { kind: 'contactSheet'; times?: number[]; maxFrames: number; columns: number; thumbWidth: number }
+
+export interface CapturedPng {
+  width: number
+  height: number
+  base64: string
+  approximations: string[]
+  time?: number
+  columns?: number
+  frames?: { time: number; approximations: string[] }[]
+}
+
+export function captureRequest(kind: CaptureRequest['kind'], input: Record<string, unknown>): CaptureRequest {
+  const integer = (key: string, range: { min: number; max: number; default: number }) => {
+    const value = input[key]
+    if (value === undefined) return range.default
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < range.min || value > range.max) {
+      throw invalidField(kind + '.' + key, `an integer from ${range.min} to ${range.max}`, value)
+    }
+    return value
+  }
+  const seconds = (value: unknown, field: string) => {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw invalidField(field, 'finite seconds >= 0', value)
+    }
+    return value
+  }
+  if (kind === 'frame') {
+    const t = input.t === undefined ? undefined : seconds(input.t, 'frame.t')
+    return { kind, t, maxWidth: integer('maxWidth', PREVIEW_CAPTURE.frame.maxWidth) }
+  }
+  const limits = PREVIEW_CAPTURE.contactSheet
+  if (input.cuts !== undefined && typeof input.cuts !== 'boolean') {
+    throw invalidField('contactSheet.cuts', 'a boolean', input.cuts)
+  }
+  const maxFrames = integer('maxFrames', limits.maxFrames)
+  let times: number[] | undefined
+  if (input.times !== undefined) {
+    if (!Array.isArray(input.times) || !input.times.length || input.times.length > limits.maxFrames.max) {
+      throw invalidField('contactSheet.times', 'an array of 1 to 24 times', input.times)
+    }
+    times = input.times.map((t, i) => seconds(t, `contactSheet.times[${i}]`)).slice(0, maxFrames)
+  }
+  return {
+    kind, times: input.cuts ? undefined : times, maxFrames,
+    columns: integer('columns', limits.columns), thumbWidth: integer('thumbWidth', limits.thumbWidth)
+  }
+}
 
 export type AgentCommand =
   | { op: 'addAsset'; asset: Asset }
@@ -57,6 +123,13 @@ export type AgentCommand =
   | { op: 'removeTimeRanges'; ranges: TimeRange[] }
   | { op: 'duplicate'; clipId: string }
   | { op: 'addTrack'; kind: TrackKind }
+  | { op: 'addMarker'; time: number; label?: string; color?: string }
+  | { op: 'updateMarker'; markerId: string; patch: Partial<Omit<TimelineMarker, 'id'>> }
+  | { op: 'removeMarker'; markerId: string }
+  | { op: 'updateTrack'; trackId: string; patch: TrackState }
+  | { op: 'groupClips'; clipIds: string[] }
+  | { op: 'ungroupClips'; clipIds?: string[]; groupId?: string }
+  | { op: 'setCanvas'; width: number; height: number; fps?: number }
   | { op: 'setPlayhead'; t: number }
   | { op: 'select'; clipId: string | null }
   | { op: 'setProjectName'; name: string }
@@ -104,6 +177,13 @@ const operations = {
   removeTimeRanges: { ranges: 'required' },
   duplicate: { clipId: 'required' },
   addTrack: { kind: 'required' },
+  addMarker: { time: 'required', label: 'optional', color: 'optional' },
+  updateMarker: { markerId: 'required', patch: 'required' },
+  removeMarker: { markerId: 'required' },
+  updateTrack: { trackId: 'required', patch: 'required' },
+  groupClips: { clipIds: 'required' },
+  ungroupClips: { clipIds: 'optional', groupId: 'optional' },
+  setCanvas: { width: 'required', height: 'required', fps: 'optional' },
   setPlayhead: { t: 'required' },
   select: { clipId: 'required' },
   setProjectName: { name: 'required' },

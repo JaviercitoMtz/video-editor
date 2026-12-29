@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os'
 import ffmpeg from 'ffmpeg-static'
 import { addAsset, addClipToTrack, createProject, updateClip } from '@shared/document/ops'
 import type { TextClip } from '@shared/types/document'
-import { trackingPatch } from '@shared/document/motion-tracking'
+import { trackingPatch, trackingTarget } from '@shared/document/motion-tracking'
+import { planReframeVertical } from '@shared/agent/macros'
 import { textLayerPose } from '@shared/subtitles/text-pose'
 import { runExport } from '../ffmpeg/runner'
 import { analyzeMotion } from './motion-tracking'
@@ -31,6 +32,67 @@ function fixture(file: string, disappear = false) {
 }
 
 describe('local subject tracking', () => {
+  it('tracks the original take on the only video layer, independent of framing and timeline offset', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 've-reframe-'))
+    try {
+      const doc = structuredClone(fixture(join(dir, 'source.mp4')))
+      const video = doc.tracks.find(t => t.kind === 'video')!
+      doc.canvas = { width: 108, height: 192, fps }
+      doc.tracks = [{ ...video, clips: [{
+        ...video.clips[0], start: 10, inPoint: 0.5, crop: { x: 0.7, y: 0, width: 0.3, height: 1 },
+        transform: { x: -80, y: 70, scale: 2, rotation: 25 }
+      }] }]
+      expect(trackingTarget(doc, 'v', null)).toHaveProperty('error')
+      const request = { mode: 'reframe' as const, clipId: 'v', bounds: { ...bounds, x: 72 / width, y: 88 / height } }
+      const result = await analyzeMotion(doc, null, request, { signal: new AbortController().signal, samples: true })
+      expect(result.samples?.[0]).toMatchObject({ width, height, t: 0 })
+      expect(result.lostAt).toBeUndefined()
+      expect(result.points).toHaveLength(19)
+      for (const p of result.points) expect(Math.abs(p.x * width - (72 + 96 * p.t))).toBeLessThan(3)
+      const [command] = planReframeVertical(doc, { ...doc.canvas, subjectPoints: { v: result.points } }).commands
+      if (command.op !== 'replaceDoc') throw new Error('Expected replaceDoc')
+      const clip = command.doc.tracks.find(t => t.kind === 'video')!.clips[0]
+      expect(clip.crop).toBeUndefined()
+      expect(clip.keyframes?.at(-1)?.x).toBeLessThan(0)
+      expect(clip.keyframes?.[0].x).toBeGreaterThan(0)
+      await expect(analyzeMotion(doc, null, { ...request, mode: undefined }, { signal: new AbortController().signal }))
+        .rejects.toThrow(/gráfico/)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  }, 30000)
+
+  it('exports the two source crops without a black seam or an extra row of the other panel', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 've-panels-'))
+    try {
+      const file = join(dir, 'split.mp4')
+      execFileSync(ffmpeg!, ['-v', 'error', '-f', 'lavfi', '-i',
+        'color=white:s=320x180:r=24:d=1,drawbox=x=160:y=0:w=160:h=180:c=0x555555:t=fill', file])
+      let doc = createProject({ name: 'Panels', width, height, fps })
+      doc = addAsset(doc, { id: 'source', path: file, type: 'video', width, height, duration: 1 })
+      doc = addClipToTrack(doc, doc.tracks[0].id, { id: 'v', assetId: 'source', start: 0, inPoint: 0, outPoint: 1 })
+      for (const [layout, splitRatio, seam] of [
+        ['camera-top-game-bottom', undefined, 70],
+        ['game-top-camera-bottom', undefined, 122],
+        ['camera-top-game-bottom', 0.66, 126]
+      ] as const) {
+        const [command] = planReframeVertical(doc, {
+          layout, splitRatio, width: 108, height: 192, cameraCrop: { x: 0, y: 0, width: 0.5, height: 1 },
+          gameCrop: { x: 0.5, y: 0, width: 0.5, height: 1 }
+        }).commands
+        if (command.op !== 'replaceDoc') throw new Error('Expected replaceDoc')
+        const out = join(dir, layout + seam + '.mp4')
+        await runExport(command.doc, out, undefined, undefined, { encoder: 'software', crf: 0, fps })
+        const pixels = execFileSync(ffmpeg!, ['-v', 'error', '-i', out, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'])
+        expect(pixels).toHaveLength(108 * 192)
+        const cameraTop = layout === 'camera-top-game-bottom'
+        for (let y = 0; y < 192; y++) {
+          const row = pixels.subarray(y * 108, (y + 1) * 108)
+          const expected = (cameraTop ? y < seam : y >= seam) ? 255 : 85
+          expect(row.every(v => Math.abs(v - expected) < 5), layout + ' row ' + y).toBe(true)
+        }
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  }, 30000)
+
   it('rejects uniform subjects and undersized boxes', () => {
     const frame = { pixels: new Uint8Array(width * height * 3), width, height, t: 0 }
     expect(() => new SubjectTracker(frame, bounds)).toThrow(/contraste/)

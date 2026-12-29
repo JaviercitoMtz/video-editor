@@ -1,4 +1,4 @@
-import type { AnyClip, CanvasSpec, EffectClip, ProjectDocument, RegionBounds, RegionKeyframe, TextClip, VideoClip } from '../types/document'
+import type { AnyClip, Asset, CanvasSpec, EffectClip, ProjectDocument, RegionBounds, RegionKeyframe, TextClip, VideoClip } from '../types/document'
 import { validBounds } from './censorship'
 import { sampleClipProps } from './keyframes'
 import { boundsOf, orderedPath, regionAt, textOffsetAt } from './motion-path'
@@ -10,6 +10,8 @@ export type TrackingPlacement = typeof TRACKING_PLACEMENTS[number]
 
 export interface TrackingRequest {
   clipId: string
+  /** Track the original video itself in normalized source coordinates. */
+  mode?: 'reframe'
   /** Absolute timeline seconds, defaulting to the start of the target clip. */
   at?: number
   duration?: number
@@ -38,13 +40,22 @@ export type TrackingTarget =
   | { kind: 'region'; clip: EffectClip }
   | { kind: 'text'; clip: TextClip }
   | { kind: 'overlay'; clip: VideoClip }
+  | { kind: 'reframe'; clip: VideoClip; asset: Asset }
 
-export function trackingTarget(doc: ProjectDocument, clipId: string, sequenceId: string | null): TrackingTarget | { error: string } {
+export function trackingTarget(doc: ProjectDocument, clipId: string, sequenceId: string | null, mode?: TrackingRequest['mode']): TrackingTarget | { error: string } {
   const found = findClip(doc, clipId)
   const track = doc.tracks.find(t => t.id === found?.trackId)
   if (!found || !track || (found.clip.sequenceId ?? null) !== sequenceId) return { error: 'Selecciona un clip de la secuencia activa.' }
   if (track.locked) return { error: 'La pista está bloqueada.' }
   if (track.hidden || ('multicam' in found.clip && found.clip.multicam?.active === false)) return { error: 'El clip seleccionado no está visible.' }
+  if (mode === 'reframe') {
+    const clip = found.clip as VideoClip
+    const asset = doc.assets.find(a => a.id === clip.assetId)
+    if (track.kind !== 'video' || clip.freezeFrame !== undefined || asset?.type !== 'video' || !asset.width || !asset.height) {
+      return { error: 'Elige un clip de video con dimensiones de origen conocidas.' }
+    }
+    return { kind: 'reframe', clip, asset }
+  }
   if (track.kind === 'text') return { kind: 'text', clip: found.clip as TextClip }
   if (track.kind === 'effect' && (found.clip as EffectClip).effect.region) return { kind: 'region', clip: found.clip as EffectClip }
   if (track.kind === 'video') {
@@ -76,6 +87,38 @@ export function trackingWindow(target: TrackingTarget, request: TrackingRequest,
 
 export const subjectCenter = (r: RegionBounds) => ({ x: r.x + r.width / 2, y: r.y + r.height / 2 })
 
+/** Replace framing in source space. Linear interpolation stays inside the same
+ * pan limits even between samples. The exporter rounds the scale factor to six
+ * decimals and truncates dimensions to even pixels, so round coverage up. */
+export function reframeTrackingPatch(
+  clip: VideoClip, asset: Asset, canvas: CanvasSpec, points: RegionKeyframe[]
+): Partial<VideoClip> {
+  if (!points?.length || !orderedPath(points) || !points.every(validBounds) ||
+      points[points.length - 1].t > clipTimelineEnd(clip) - clip.start + 1e-6) {
+    throw new Error('Trayectoria de seguimiento inválida.')
+  }
+  if (!asset.width || !asset.height) throw new Error('Faltan las dimensiones del video.')
+  const fit = Math.min(canvas.width / asset.width, canvas.height / asset.height)
+  const cover = Math.ceil(Math.max(canvas.width / asset.width, canvas.height / asset.height) * 1e6) / 1e6
+  const scale = cover / fit
+  const pan = (center: number, source: number, size: number) => {
+    const extent = source * cover
+    const limit = Math.max(0, Math.floor(extent / 2) - size / 2)
+    return Math.max(-limit, Math.min(limit, (0.5 - center) * extent))
+  }
+  const keyframes = points.map(point => {
+    const { x, y } = subjectCenter(point)
+    return {
+      t: point.t, x: pan(x, asset.width!, canvas.width), y: pan(y, asset.height!, canvas.height),
+      rotation: 0, scale, opacity: sampleClipProps(clip, point.t).opacity
+    }
+  })
+  return {
+    transform: { x: keyframes[0].x, y: keyframes[0].y, rotation: 0, scale },
+    keyframes, crop: undefined, effect: undefined, stabilization: undefined
+  }
+}
+
 // Keep authored frames outside the analysis interval. When starting partway
 // through a clip, preserve the previous frame instead of moving the entire intro.
 function replaceRange<T extends { t: number }>(
@@ -93,6 +136,7 @@ function replaceRange<T extends { t: number }>(
 
 /** Shared by HTTP and UI. Updating the clip is a separate, undoable action. */
 export function trackingPatch(target: TrackingTarget, canvas: CanvasSpec, points: RegionKeyframe[], placement?: TrackingPlacement): Partial<AnyClip> {
+  if (target.kind === 'reframe') return reframeTrackingPatch(target.clip, target.asset, canvas, points)
   if (!points.length || !orderedPath(points) || !points.every(validBounds)) throw new Error('Trayectoria de seguimiento inválida.')
   const start = points[0].t
   const { fps, width, height } = canvas

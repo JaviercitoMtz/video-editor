@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Asset, EffectClip, ProjectDocument, TextClip, VideoClip } from '@shared/types/document'
-import { findClip, projectSequenceView } from '@shared/document/ops'
+import { clipTimelineDuration, findClip, projectSequenceView } from '@shared/document/ops'
 import { sampleClipProps } from '@shared/document/keyframes'
 import { DEFAULT_CENSORSHIP_REGION, censorshipPixels } from '@shared/document/censorship'
 import { editRegion, regionAt } from '@shared/document/motion-path'
@@ -14,6 +14,7 @@ import { Badge, Button, cx } from '@renderer/ui'
 import { hasOpenLayer } from '@renderer/ui/dom'
 import { IconBloqueada, IconDibujarZona, IconInfo, IconIrAlInicio } from '@renderer/ui/icons'
 import { useRegionDraw } from './region-draw'
+import { SafeZones, type SafeZonePreset } from './SafeZones'
 import {
   HANDLE_CURSOR,
   REGION_HANDLES,
@@ -173,10 +174,11 @@ const isDefaultRegion = (r: NormRect): boolean => {
 // handles to scale (font size for text), top handle to rotate video layers.
 // Censorship zones get their own rectangle (move, 8 resize handles, draw mode,
 // keyboard), and a double click on a text opens an in-place text editor.
-export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
+export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame, safeZone = 'none' }: {
   canvasRef: React.RefObject<HTMLCanvasElement | null>
   viewDoc: ProjectDocument
   getVideoFrame: GetVideoFrame
+  safeZone?: SafeZonePreset
 }) {
   const assets = useMemo(() => new Map(viewDoc.assets.map(asset => [asset.id, asset])), [viewDoc.assets])
   const playhead = useEditorStore((s) => s.playhead)
@@ -364,11 +366,16 @@ export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
     tl: number,
     vals: { x: number; y: number; scale: number; rotation: number; opacity: number }
   ): void => {
-    if (clip.keyframes && clip.keyframes.length > 0) {
-      useEditorStore.getState().upsertKeyframe(clip.id, {
-        t: Math.round(tl * 100) / 100,
-        ...vals
-      })
+    const state = useEditorStore.getState()
+    const fps = state.doc.canvas.fps
+    const time = Math.min(clipTimelineDuration(clip), Math.round(tl * fps) / fps)
+    if (clip.keyframes?.length || state.autoFrames) {
+      if (!clip.keyframes?.length && time > 0) {
+        updateClip(clip.id, { keyframes: [{ t: 0, ...sampleClipProps(clip, 0) }, { t: time, ...vals }] })
+      } else {
+        const existing = clip.keyframes?.find((k) => Math.abs(k.t - time) < 0.5 / fps)
+        state.upsertKeyframe(clip.id, { ...(existing?.ease ? { ease: existing.ease } : {}), t: time, ...vals })
+      }
     } else {
       updateClip(clip.id, {
         transform: { x: vals.x, y: vals.y, scale: vals.scale, rotation: vals.rotation }
@@ -683,6 +690,7 @@ export function CanvasOverlay({ canvasRef, viewDoc, getVideoFrame }: {
       onLostPointerCapture={onPointerCancel}
       onDoubleClick={onDoubleClick}
     >
+      {rect.width > 0 && rect.height > 0 && <SafeZones preset={safeZone} />}
       {selBox && !selBox.locked && (
         <div
           style={{

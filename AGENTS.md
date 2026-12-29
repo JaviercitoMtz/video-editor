@@ -130,6 +130,13 @@ Available ops (see `AgentCommand` in `src/shared/agent/commands.ts`):
 | op | payload | notes |
 |---|---|---|
 | `addMedia` | `assetId, at?, trackId?, ref?` | video clips with audio auto-detach their audio track |
+| `addMarker` | `time, label?, color?` | Main timeline only. Time is in seconds, color is `#RRGGBB`. Returns `markerId`. |
+| `updateMarker` | `markerId, patch` | Main timeline only. Supply at least one of `time`, `label`, `color`. |
+| `removeMarker` | `markerId` | Remove an existing marker on the main timeline. |
+| `updateTrack` | `trackId, patch` | Supply at least one of `name`, `locked`, `hidden`, `muted`, `gain` (0–2), `pan` (−1 to 1). |
+| `groupClips` | `clipIds` | At least two distinct editable clips on unlocked tracks in the active sequence. Returns `groupId`. |
+| `ungroupClips` | `clipIds` or `groupId` | Choose exactly one. Dissolves the entire referenced group or groups. Every member must be editable in the active sequence. |
+| `setCanvas` | `width, height, fps?` | Main timeline only. Even integers from 64 to 7680 pixels. Frame rate from 1 to 240, unchanged if omitted. |
 | `addText` | `text, at, duration?, trackId?, template?, preset?, style?, animIn?, animOut?, animInDuration?, animOutDuration?, source?, speaker?, words?, karaoke?, motionPath?, ref?` | First unlocked text track by default. Template first, preset second, explicit fields last. Words and motion points use clip-relative seconds. |
 | `importSubtitles` | `format, content, at?, preset?` | Import SRT or WebVTT text in a new track. The optional offset defaults to 0. |
 | `cutTranscript` | `anchor, focus?` or `range: {start,end}` | Ripple-delete a spoken selection from the active sequence. |
@@ -215,6 +222,24 @@ The template scales to the project canvas. A `preset` modifies the style and
 explicit values take precedence. An explicit `trackId` must be an unlocked text
 track. Without it the editor picks the first unlocked text track.
 
+### MCP server (`node scripts/mcp-server.cjs`)
+
+Run with Node.js 20+ from the repository root. For example, register the
+stdio server with a Codex CLI client from PowerShell using an absolute path.
+
+```powershell
+codex mcp add video-editor -- node (Resolve-Path .\scripts\mcp-server.cjs).Path
+```
+
+The adapter connects to the running editor on `127.0.0.1:7899`. If the editor
+uses another port, set `VIDEO_EDITOR_AGENT_PORT` to the same value for both
+processes. With the editor closed, only the ten base tools are listed.
+Refresh the tool list after opening the editor to discover `cmd_<op>` tools
+from `GET /capabilities`. Each executes one live operation. Use
+`preview_commands` to simulate a batch, then `run_commands` with the revision
+and sequence from `get_doc`. Both `capture_frame` and `contact_sheet` return
+a PNG and text with preview approximations.
+
 ### Agent API v2: plan safely, then verify
 
 - `GET /capabilities` — read `commands.operations` for the public commands
@@ -252,7 +277,7 @@ track. Without it the editor picks the first unlocked text track.
   `autoSubtitles`, `detectSilences`, `removeSilences`, `export`,
   `renderPreview`, `verifyRender`, `trackMotion`, `syncMulticam` and `contentWorkflow`.
   Pass `expectedRevision` and `expectedSequenceId` **inside `payload`** for
-  transcription, subtitle, silence-removal, tracking, sync and preview jobs.
+  transcription, subtitle, silence-removal, tracking, sync, export and preview jobs.
   The corresponding direct routes take these fields at the top level.
 - `removeSilences` and `autoSubtitles` bind to the project, revision and
   sequence active when the request is dispatched. A changed destination ends
@@ -297,6 +322,29 @@ track. Without it the editor picks the first unlocked text track.
 
 Prefer `/jobs` for analysis, transcription and export. Direct legacy endpoints
 remain available for compatibility but hold one HTTP request open.
+
+### Inspect the edited program
+
+- `GET /frame?t=1.5&maxWidth=640` captures the active sequence at timeline
+  seconds `t` (default current playhead, finite and nonnegative). Width is
+  capped at the smaller of the canvas width and `maxWidth` (320–1920,
+  default 1280). Add `&format=png` for raw PNG bytes and, when applicable,
+  a comma-separated `X-Preview-Approximations` header.
+- `POST /contact-sheet` with `{"times":[0,1.5,3],"columns":3,"thumbWidth":320}`
+  returns one time-labelled PNG grid in the supplied order. Omit `times` or
+  use `{"cuts":true}` to sample visible clip starts and midpoints across the
+  edit, falling back to the playhead. Supply 1–24 times. `maxFrames` limits
+  either mode (1–24, default 9). Columns range from 1 to 6 (default 3)
+  and thumbnail widths from 96 to 640 px (default 320).
+
+JSON includes `time` or `frames` with per-frame times and warnings, `columns`
+for a sheet, `width`, `height`, `mimeType`, `base64`, `dataUrl`, `approximations`,
+`revision` and `activeSequenceId`. See `GET /capabilities` under `preview`.
+The viewer briefly seeks and restores playback without editing. Let one
+capture finish before starting another. The program includes the real libass
+overlay when ready and the final fade. Check warnings such as `lut-3d`,
+`stabilization` or `basic-text-and-ass-animations` and use `/preview-render`
+when the exact exported result matters.
 
 ### API errors
 
@@ -627,7 +675,9 @@ curl -s -X POST http://127.0.0.1:7899/load-project -d '{ "path": "C:/projects/mi
   need to re-`/import` files just to make the preview stream them.
 - Saved projects use `schemaVersion: 3`. Files without a version are treated
   as version 1. On open, v1/v2 projects convert subtitle sizes to CSS em px and
-  retain their legacy font selection, wrapping, and ASS rounding. A higher
+  retain their legacy font selection, wrapping, and ASS rounding. Reading
+  projects and recovery copies also drops legacy outgoing dissolves, which
+  had no visual effect. New edits accept dissolve only on `transitionIn`. A higher
   version is rejected with a message naming the file version and the supported
   version. Saving rejects
   clips with missing asset references.
@@ -645,6 +695,18 @@ normalization and LUTs. The fast viewer approximates regular 3D LUTs up to
 curl -s -X POST http://127.0.0.1:7899/export -H "Content-Type: application/json" \
   -d '{ "path": "C:/videos/out.mp4", "settings": { "crf": 20, "fps": 30 } }'
 ```
+
+`POST /export`, the `export` job and MCP `export_video` render the active view
+by default, like `/frame`. Use `scope: "main"` for the full composite or
+`scope: "sequence"` with an existing `sequenceId` for a specific sequence.
+Supplying only `sequenceId` implies `"sequence"`. Omit it for `"active"` and
+`"main"`. Optional `range: { "start": 0, "end": 2.5 }` is in seconds and
+must fit the selected view. Invalid targets and ranges return HTTP 400.
+
+Pass `expectedRevision` and `expectedSequenceId` from `GET /doc` to check
+the editor state, even when exporting a different sequence. A mismatch
+returns HTTP 409 `revision_conflict`. Put all export fields inside `payload`
+for `POST /jobs`. The job snapshots the selected view before entering the queue.
 
 Render a saved project without opening the editor. Build the local checkout
 first with `npm run build`.

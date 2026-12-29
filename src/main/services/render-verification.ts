@@ -1,6 +1,7 @@
 import { spawn } from 'child_process'
 import { promises as fs } from 'fs'
 import { ffmpegBin, ffprobeBin } from '../ffmpeg/bin-paths'
+import { loudnormFilter, readLoudnormStats } from '../ffmpeg/compile'
 
 export interface RenderVerificationIssue {
   severity: 'error' | 'warning' | 'info'
@@ -18,6 +19,9 @@ export interface RenderVerificationReport {
   size: number
   streams: { video: number; audio: number }
   peakAudioDb?: number
+  integratedLufs?: number
+  truePeakDbtp?: number
+  loudnessRangeLu?: number
   blackRanges: Array<{ start: number; end: number; duration: number }>
   issues: RenderVerificationIssue[]
 }
@@ -104,7 +108,8 @@ export async function verifyRenderedMedia(
     filters.push('-vf', `blackdetect=d=${options.blackMinDuration ?? 0.25}:pix_th=${options.blackPixelThreshold ?? 0.1}`)
   }
   if (streams.audio > 0) {
-    filters.push('-af', 'astats=metadata=1:reset=0')
+    // Read sample peaks on the original audio, before loudnorm's oversampling.
+    filters.push('-af', `astats=metadata=1:reset=0,aresample=192000,${loudnormFilter()}:print_format=json`)
   }
   options.onProgress?.(0.08, 'Decoding render and checking output')
   const decoded = await run(
@@ -140,6 +145,7 @@ export async function verifyRenderedMedia(
     .map((match) => match[1].toLowerCase() === '-inf' ? Number.NEGATIVE_INFINITY : Number(match[1]))
     .filter((value) => !Number.isNaN(value))
   const peakAudioDb = peaks.length > 0 ? Math.max(...peaks) : undefined
+  const loudness = streams.audio > 0 ? readLoudnormStats(decoded.stderr) : undefined
   const clippingThreshold = options.clippingThresholdDb ?? -0.1
   if (peakAudioDb !== undefined && peakAudioDb >= clippingThreshold) {
     issues.push({
@@ -160,6 +166,9 @@ export async function verifyRenderedMedia(
     size: stat.size,
     streams,
     peakAudioDb,
+    integratedLufs: loudness?.input_i,
+    truePeakDbtp: loudness?.input_tp,
+    loudnessRangeLu: loudness?.input_lra,
     blackRanges,
     issues
   }

@@ -1,18 +1,19 @@
 import { cacheInfo, clearAnalysisCache } from '../services/cache-budget'
 import { hardwareProfile, analysisQueue } from '../services/resources'
 import { createHash, randomBytes } from 'crypto'
+import { crc32 } from 'node:zlib'
 
-import { isProjectDocument, projectVersionError } from '@shared/document/validation'
-import { normalizeProjectDocument } from '@shared/document/ops'
+import { isProjectDocument, isRecord, normalizeLegacyProjectDocument, projectVersionError } from '@shared/document/validation'
+import { normalizeProjectDocument, projectDuration, projectSequenceView, type TimeRange } from '@shared/document/ops'
 import type { SubtitleFormat } from '@shared/subtitles/files'
 
 export { isProjectDocument } from '@shared/document/validation'
 
-import { ipcMain, dialog, BrowserWindow, app, type OpenDialogOptions } from 'electron'
+import { ipcMain, dialog, BrowserWindow, app, nativeImage, type OpenDialogOptions } from 'electron'
 
 import { promises as fs } from 'fs'
 
-import { dirname, extname, isAbsolute, join } from 'path'
+import { basename, dirname, extname, isAbsolute, join } from 'path'
 
 import { probe, thumbnail, waveform, extractPcm16k, createProxy, detectSilences } from '../services/media'
 import type { PreviousReel } from '@shared/reel/convert'
@@ -20,7 +21,8 @@ import { readReelFolder, restoreReelOverlayPaths } from '../services/reel-import
 
 import { cachedMediaJson } from '../services/media-cache'
 
-import { runExport } from '../ffmpeg/runner'
+import { runExport, validatedExportRange } from '../ffmpeg/runner'
+import type { ExportBatchItem } from '../../preload'
 import { ReferencePreview } from '../services/reference-preview'
 import { registerMotionTrackingIpc } from './motion-tracking'
 import { registerMulticamSyncIpc } from './multicam-sync'
@@ -191,7 +193,7 @@ async function readValidProject(path: string): Promise<ProjectDocument | null> {
 
   try {
 
-    const parsed = JSON.parse(await fs.readFile(path, 'utf8')) as unknown
+    const parsed = normalizeLegacyProjectDocument(JSON.parse(await fs.readFile(path, 'utf8')))
 
     return isProjectDocument(parsed) ? parsed : null
 
@@ -236,8 +238,10 @@ async function readAutosaveEnvelope(path: string): Promise<AutosaveEnvelope | nu
   } catch {
     return null
   }
-  const versionError = projectVersionError((parsed as Partial<AutosaveEnvelope> | null)?.doc)
+  if (!isRecord(parsed)) return null
+  const versionError = projectVersionError(parsed.doc)
   if (versionError) throw new Error(versionError)
+  parsed.doc = normalizeLegacyProjectDocument(parsed.doc)
   if (!isAutosaveEnvelope(parsed)) return null
   await restoreReelOverlayPaths(parsed.doc)
   // Old snapshots lack a dirty flag. Treat them as unsaved.
@@ -409,7 +413,75 @@ function createAutosaveEnvelope(
 
 const exportControllers = new Map<number, AbortController>()
 
+// Reserve exclusively before handing off to the queued renderer, including
+// when another window is exporting to the same directory.
+async function reserveExportPath(folder: string, name: string, signal: AbortSignal): Promise<string> {
+  const cleaned = name.replace(/\.mp4$/i, '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
+  const stem = Array.from(cleaned).slice(0, 48).join('').replace(/^[. ]+|[. ]+$/g, '')
+  const base = !stem || /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(\.|$)/i.test(stem) ? 'Video' : stem
+  for (let n = 1; ; n++) {
+    signal.throwIfAborted()
+    const path = join(folder, base + (n === 1 ? '' : ` (${n})`) + '.mp4')
+    try {
+      const file = await fs.open(path, 'wx')
+      await file.close()
+      return path
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+  }
+}
 
+
+
+const MAX_PNG_BYTES = 32 * 1024 * 1024
+const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex')
+const PNG_END = Buffer.from('0000000049454e44ae426082', 'hex')
+
+function decodeCoverPng(base64: unknown): Buffer {
+  if (typeof base64 !== 'string' || !base64.length || base64.length > 4 * Math.ceil(MAX_PNG_BYTES / 3) ||
+      base64.length % 4 !== 0 || /[^A-Za-z0-9+/=]|=(?!=?$)/.test(base64)) {
+    throw new Error('Invalid PNG image payload.')
+  }
+  const bytes = Buffer.from(base64, 'base64')
+  if (bytes.length > MAX_PNG_BYTES || bytes.length < 33 + 12 + PNG_END.length ||
+      !bytes.subarray(0, 8).equals(PNG_SIGNATURE) || bytes.readUInt32BE(8) !== 13 ||
+      bytes.toString('latin1', 12, 16) !== 'IHDR') {
+    throw new Error('Invalid PNG image bytes.')
+  }
+  // Walk every chunk to verify CRCs and reject trailing bytes or duplicate IEND.
+  let offset = 8
+  let sawIend = false
+  while (offset + 12 <= bytes.length) {
+    const length = bytes.readUInt32BE(offset)
+    const typeStart = offset + 4
+    const dataEnd = offset + 8 + length
+    const crcEnd = dataEnd + 4
+    if (length > 0x7fffffff || crcEnd > bytes.length) throw new Error('Invalid PNG image bytes.')
+    const type = bytes.toString('latin1', typeStart, typeStart + 4)
+    if (!/^[A-Za-z]{4}$/.test(type)) throw new Error('Invalid PNG image bytes.')
+    if (crc32(bytes.subarray(typeStart, dataEnd)) !== bytes.readUInt32BE(dataEnd)) {
+      throw new Error('Invalid PNG image bytes.')
+    }
+    offset = crcEnd
+    if (type === 'IEND') {
+      if (length !== 0 || offset !== bytes.length) throw new Error('Invalid PNG image bytes.')
+      sawIend = true
+      break
+    }
+  }
+  if (!sawIend) throw new Error('Invalid PNG image bytes.')
+  const width = bytes.readUInt32BE(16)
+  const height = bytes.readUInt32BE(20)
+  if (!width || !height || width > 16384 || height > 16384) throw new Error('Invalid PNG image dimensions.')
+  if (nativeImage) {
+    const image = nativeImage.createFromBuffer(bytes)
+    if (image.isEmpty()) throw new Error('Invalid PNG image data.')
+    const size = image.getSize()
+    if (!(size.width > 0 && size.height > 0)) throw new Error('Invalid PNG image dimensions.')
+  }
+  return bytes
+}
 
 export function registerIpc(): void {
   registerMotionTrackingIpc(documentPathsAreAllowed)
@@ -555,7 +627,7 @@ export function registerIpc(): void {
 
     assertAllowedPath(filePath)
 
-    return cachedMediaJson(mediaCacheRoot(), 'waveforms', filePath, 'waveform-v2:400', () =>
+    return cachedMediaJson(mediaCacheRoot(), 'waveforms', filePath, 'waveform-v3:10hz:400-32000', () =>
 
       waveform(filePath)
 
@@ -616,6 +688,32 @@ export function registerIpc(): void {
   })
 
 
+
+  ipcMain.handle('media:importDropped', async (event, paths: unknown) => {
+    assertEditor(event)
+    if (!Array.isArray(paths)) throw new Error('Se esperaba una lista de archivos.')
+    const assets: Asset[] = []
+    // Probe in drop order without starting a process per file simultaneously.
+    for (const path of paths) {
+      if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') ||
+          !MEDIA_EXTENSIONS.includes(extname(path).slice(1).toLowerCase())) continue
+      try {
+        if (!(await fs.stat(path)).isFile()) continue
+        const asset = await probe(path)
+        if (asset.type === 'audio' && !asset.hasAudio) continue
+        if (asset.type === 'image' && (!asset.width || !asset.height)) continue
+        allowPath(path)
+        assets.push(asset)
+      } catch {
+        // One missing or damaged file must not discard the rest of the selection.
+      }
+    }
+    const skipped = paths.length - assets.length
+    const warning = skipped
+      ? `Archivos omitidos: ${skipped}. Comprueba que sean videos, audios o imágenes compatibles y accesibles.`
+      : null
+    return { assets, warning }
+  })
 
   ipcMain.handle('media:pick', async (): Promise<Asset[]> => {
 
@@ -683,7 +781,7 @@ export function registerIpc(): void {
 
 
 
-  ipcMain.handle('export:run', async (event, doc: ProjectDocument, settings?: ExportSettings) => {
+  ipcMain.handle('export:run', async (event, doc: ProjectDocument, settings?: ExportSettings, range?: TimeRange) => {
 
     if (!isProjectDocument(doc) || !documentPathsAreAllowed(doc)) {
 
@@ -691,6 +789,7 @@ export function registerIpc(): void {
 
     }
 
+    validatedExportRange(range)
     const win = BrowserWindow.fromWebContents(event.sender)
 
     const saveOpts = {
@@ -711,6 +810,7 @@ export function registerIpc(): void {
 
     if (result.canceled || !result.filePath) return { canceled: true as const }
 
+    if (exportControllers.has(event.sender.id)) throw new Error('Ya hay una exportación en curso.')
     event.sender.send('export:destination-confirmed')
     const controller = new AbortController()
 
@@ -728,7 +828,8 @@ export function registerIpc(): void {
 
         controller.signal,
 
-        settings
+        settings,
+        range
 
       )
 
@@ -749,6 +850,63 @@ export function registerIpc(): void {
   })
 
 
+
+  ipcMain.handle('export:runBatch', async (event, doc: ProjectDocument, items: ExportBatchItem[]) => {
+    if (!isProjectDocument(doc) || !documentPathsAreAllowed(doc)) {
+      throw new Error('Cannot export an invalid project or unapproved media paths.')
+    }
+    if (!Array.isArray(items) || !items.length) throw new Error('La cola de exportación está vacía.')
+    for (const item of items) {
+      if (!item || typeof item.fileName !== 'string') throw new Error('Nombre de archivo no válido.')
+      if (item.sequenceId !== undefined && !doc.sequences?.some(s => s.id === item.sequenceId)) {
+        throw new Error('Una secuencia de la cola ya no existe.')
+      }
+      const duration = projectDuration(projectSequenceView(doc, item.sequenceId))
+      const range = validatedExportRange(item.range)
+      if (!duration || (range && range.end > duration + 1e-6)) {
+        throw new Error('Un tramo de la cola queda fuera de la línea de tiempo.')
+      }
+    }
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const options: OpenDialogOptions = {
+      title: 'Elegir carpeta de exportación', properties: ['openDirectory', 'createDirectory']
+    }
+    const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    const folder = result.filePaths[0]
+    if (result.canceled || !folder) return { canceled: true }
+    if (exportControllers.has(event.sender.id)) throw new Error('Ya hay una exportación en curso.')
+    const controller = new AbortController()
+    const { signal } = controller
+    exportControllers.set(event.sender.id, controller)
+    let label = ''
+    try {
+      for (const [index, item] of items.entries()) {
+        signal.throwIfAborted()
+        const target = projectSequenceView(doc, item.sequenceId)
+        const path = await reserveExportPath(folder, item.fileName, signal)
+        label = `${index + 1}/${items.length} · ${basename(path)}`
+        try {
+          signal.throwIfAborted()
+          await runExport(target, path, (p, update) => {
+            const fraction = (index + p) / items.length
+            event.sender.send('export:progress', fraction, {
+              stage: 'preparing', ...update, fraction, detail: label + (update ? ' · ' + update.detail : '')
+            })
+          }, signal, item.settings, item.range)
+        } catch (error) {
+          // runExport publishes by rename. Only a failed reservation is empty.
+          if ((await fs.stat(path).catch(() => null))?.size === 0) await fs.unlink(path)
+          throw error
+        }
+      }
+      return { ok: true, path: folder }
+    } catch (error) {
+      if (signal.aborted) return { canceled: true }
+      return { ok: false, error: [label, error instanceof Error ? error.message : String(error)].filter(Boolean).join(' · ') }
+    } finally {
+      exportControllers.delete(event.sender.id)
+    }
+  })
 
   ipcMain.handle('export:cancel', (event) => {
 
@@ -779,6 +937,31 @@ export function registerIpc(): void {
   )
 
 
+
+  ipcMain.handle('image:savePng', async (event, base64: string, defaultName?: string) => {
+    const bytes = decodeCoverPng(base64)
+    const safeName = (typeof defaultName === 'string' && defaultName.trim() ? defaultName.trim() : 'portada')
+      .replace(/[<>:"/\\|?*]+/g, '-')
+      .replace(/\.png$/i, '')
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const opts = {
+      title: 'Guardar portada PNG',
+      defaultPath: `${safeName || 'portada'}.png`,
+      filters: [{ name: 'Imagen PNG', extensions: ['png'] }]
+    }
+    const result = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+    if (result.canceled || !result.filePath) return { canceled: true as const }
+    const tmp = `${result.filePath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
+    try {
+      await fs.mkdir(dirname(result.filePath), { recursive: true })
+      await fs.writeFile(tmp, bytes)
+      await fs.rename(tmp, result.filePath)
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => undefined)
+      throw error
+    }
+    return { ok: true as const, path: result.filePath }
+  })
 
   ipcMain.handle('project:save', async (event, doc: ProjectDocument) => {
 
@@ -943,7 +1126,7 @@ export async function readProjectFile(
 
   try {
 
-    parsed = JSON.parse(raw)
+    parsed = normalizeLegacyProjectDocument(JSON.parse(raw))
 
   } catch {
 

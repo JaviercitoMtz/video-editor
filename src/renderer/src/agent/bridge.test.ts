@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createProject } from '@shared/document/ops'
+import { createProject, projectSequenceView } from '@shared/document/ops'
+import { bindFramePreview } from '@renderer/player/frame-capture'
 import { isProjectDocument } from '@shared/document/validation'
 import { useEditorStore } from '@renderer/store/editor-store'
 import { handleAgentAction } from './bridge'
@@ -12,12 +13,217 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
+describe('program frame capture', () => {
+  let unbind: () => void
+  afterEach(() => unbind?.())
+
+  function viewer() {
+    const { doc, activeSequenceId } = useEditorStore.getState()
+    const canvas = { width: doc.canvas.width, height: doc.canvas.height } as HTMLCanvasElement
+    const overlay = { name: 'libass' } as unknown as HTMLCanvasElement
+    const ctx = { drawImage: vi.fn(), fillRect: vi.fn(), fillText: vi.fn() }
+    const draw = vi.fn(async (_time: number): Promise<HTMLCanvasElement | null> => overlay)
+    const restore = vi.fn()
+    const controller = {
+      renderAt: vi.fn(), pause: vi.fn(), play: vi.fn(),
+      getVideoFrame: vi.fn(() => ({ color: '#112233', srcW: 1920, srcH: 1080 }))
+    }
+    vi.stubGlobal('document', { createElement: () => ({
+      getContext: () => ctx, toDataURL: () => 'data:image/png;base64,iVBORw0KGgo='
+    }) })
+    unbind = bindFramePreview({
+      doc, activeSequenceId, viewDoc: projectSequenceView(doc, activeSequenceId), canvas, controller,
+      subtitles: () => ({ draw, restore }), lutMissing: () => false, showingReference: () => false
+    })
+    return { ctx, draw, restore, controller, canvas, overlay }
+  }
+
+  const capture = (request: object) => handleAgentAction('capturePreview', { request })
+
+  it('composites the awaited subtitle canvas before the program fade and leaves the store untouched', async () => {
+    await handleAgentAction('apply', { commands: [
+      { op: 'addText', text: 'Title', at: 1, duration: 2 },
+      { op: 'addEffect', type: 'program-fade', at: 1, duration: 2, intensity: 1 },
+      { op: 'setPlayhead', t: 2 }
+    ] })
+    const before = useEditorStore.getState()
+    const { ctx, canvas, overlay, draw, restore, controller } = viewer()
+    draw.mockImplementationOnce(async () => {
+      await Promise.resolve()
+      expect(ctx.drawImage).not.toHaveBeenCalled()
+      return overlay
+    })
+    expect(await capture({ kind: 'frame' })).toEqual({
+      time: 2, width: 1280, height: 720, base64: 'iVBORw0KGgo=', approximations: []
+    })
+    expect(ctx.drawImage.mock.calls).toEqual([[canvas, 0, 0, 1280, 720], [overlay, 0, 0, 1280, 720]])
+    expect(ctx.fillRect.mock.invocationCallOrder.at(-1)).toBeGreaterThan(ctx.drawImage.mock.invocationCallOrder.at(-1)!)
+    expect(restore).toHaveBeenCalledWith(2)
+    expect(controller.play).not.toHaveBeenCalled()
+    draw.mockResolvedValueOnce(null)
+    expect(await capture({ kind: 'frame', t: 1.5 })).toMatchObject({ approximations: ['basic-text-and-ass-animations'] })
+    expect(useEditorStore.getState()).toBe(before)
+  })
+
+  it('samples visible nested cuts, labels the grid and reports only active approximations', async () => {
+    const doc = createProject({ name: 'Nested', width: 1920, height: 1080 })
+    doc.sequences = [{ id: 'nested', name: 'Nested' }]
+    doc.assets.push({ id: 'source', type: 'color', color: '#112233', duration: 0 })
+    const clip = { id: 'cut', assetId: 'source', start: 1, inPoint: 0, outPoint: 1, sequenceId: 'nested' }
+    doc.tracks.push({ kind: 'video', id: 'layer', locked: true, clips: [
+      { ...clip, adjust: { lutPath: 'grade.cube' }, stabilization: { enabled: true, smoothing: 0.4, strength: 0.5 } },
+      { ...clip, id: 'second', start: 2 },
+      { ...clip, id: 'other', start: 3, sequenceId: undefined },
+      { ...clip, id: 'inactive', start: 4, multicam: { groupId: 'g', segmentId: 's', angle: 2, active: false } }
+    ] }, { kind: 'video', id: 'hidden', hidden: true, clips: [{ ...clip, id: 'hidden-clip', start: 5 }] })
+    useEditorStore.getState().setDoc(doc)
+    useEditorStore.getState().enterSequence('nested')
+    const before = useEditorStore.getState()
+    const { ctx, controller } = viewer()
+    const approximations = ['lut-3d', 'stabilization']
+    expect(await capture({ kind: 'contactSheet', cuts: true, columns: 2 })).toMatchObject({
+      columns: 2, width: 640, height: 408, approximations,
+      frames: [{ time: 1, approximations }, { time: 1.5, approximations }, { time: 2, approximations: [] }, { time: 2.5, approximations: [] }]
+    })
+    expect(ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['0:01.00', '0:01.50', '0:02.00', '0:02.50'])
+    expect(await capture({ kind: 'contactSheet', maxFrames: 2 })).toMatchObject({ frames: [{ time: 1 }, { time: 2.5 }] })
+    expect(controller.renderAt).toHaveBeenLastCalledWith(before.playhead)
+    expect(useEditorStore.getState()).toBe(before)
+  })
+
+  it('restores playback after errors, and preserves an intervening owner seek', async () => {
+    await handleAgentAction('apply', { commands: [{ op: 'addText', text: 'Title', at: 0, duration: 4 }] })
+    useEditorStore.getState().setPlaying(true)
+    const before = useEditorStore.getState()
+    const { draw, controller } = viewer()
+    draw.mockRejectedValueOnce(new Error('worker failed'))
+    await expect(capture({ kind: 'frame', t: 1 })).rejects.toThrow('worker failed')
+    expect(controller.pause).toHaveBeenCalledOnce()
+    expect(controller.play).toHaveBeenCalledOnce()
+    expect(controller.renderAt).toHaveBeenLastCalledWith(before.playhead)
+    expect(useEditorStore.getState()).toBe(before)
+    draw.mockImplementationOnce(async () => { before.setPlayhead(3); return null })
+    await expect(capture({ kind: 'frame', t: 2 })).rejects.toMatchObject({ code: 'revision_conflict' })
+    expect(controller.renderAt).toHaveBeenLastCalledWith(3)
+    expect(useEditorStore.getState().playhead).toBe(3)
+    before.setPlaying(false)
+  })
+})
+
 describe('agent command transactions', () => {
   const apply = async (...commands: object[]) =>
     await handleAgentAction('apply', { commands }) as {
       doc: ReturnType<typeof createProject>
-      commandResults: Array<{ applied: boolean; clipId?: string; trackId?: string; start?: number; reason?: string }>
+      commandResults: Array<{ applied: boolean; clipId?: string; trackId?: string; markerId?: string; groupId?: string; start?: number; reason?: string }>
     }
+
+  it('previews and commits markers, track state, canvas and grouping as one undo step', async () => {
+    const { commandResults } = await apply({ op: 'addText', text: 'A', at: 0 }, { op: 'addText', text: 'B', at: 3 },
+      { op: 'addMarker', time: 2 })
+    const clipIds = commandResults.slice(0, 2).map(item => item.clipId!)
+    const markerId = commandResults[2].markerId!
+    const before = useEditorStore.getState()
+    const trackId = before.doc.tracks[1].id
+    const patch = { name: 'Voice', locked: true, hidden: false, muted: true, gain: 2, pan: -1 }
+    const canvas = { width: 1080, height: 1920, fps: 29.97 }
+    const commands = [
+      { op: 'addMarker', time: 0, color: '#1234ab', label: 'Start' },
+      { op: 'updateMarker', markerId, patch: { time: 4, label: 'End', color: '#abcdef' } },
+      { op: 'updateTrack', trackId, patch }, { op: 'setCanvas', ...canvas }, { op: 'groupClips', clipIds }
+    ]
+    const preview = await handleAgentAction('preview', { commands })
+    expect(preview).toMatchObject({ doc: { canvas, markers: [{ time: 0 }, { time: 4 }] } })
+    expect(useEditorStore.getState()).toBe(before)
+    const result = await apply(...commands)
+    const groupId = result.commandResults[4].groupId
+    expect(groupId).toEqual(expect.any(String))
+    expect(result.doc.markers).toEqual([
+      { id: result.commandResults[0].markerId, time: 0, color: '#1234ab', label: 'Start' },
+      { id: markerId, time: 4, label: 'End', color: '#abcdef' }
+    ])
+    expect(result.doc.tracks[1]).toMatchObject(patch)
+    expect(result.doc.tracks[2].clips.map(clip => clip.groupId)).toEqual([groupId, groupId])
+    expect(result.doc.canvas).toEqual(canvas)
+    const grouped = useEditorStore.getState()
+    expect(grouped.past.length).toBe(before.past.length + 1)
+    expect(grouped.selectedClipIds).toEqual(before.selectedClipIds)
+    expect(grouped.documentRevision).toBeGreaterThan(before.documentRevision)
+    const edits = [{ op: 'removeMarker', markerId }, { op: 'ungroupClips', groupId }]
+    await expect(handleAgentAction('preview', { commands: edits })).resolves.toMatchObject({
+      doc: { markers: [{ time: 0 }] }, commandResults: [{ applied: true }, { updatedClipIds: clipIds }]
+    })
+    expect(useEditorStore.getState()).toBe(grouped)
+    const ungrouped = await apply(...edits)
+    expect(ungrouped.doc.tracks[2].clips.every(clip => !clip.groupId)).toBe(true)
+    expect(ungrouped.doc.markers).toHaveLength(1)
+    await apply({ op: 'undo' })
+    expect((await apply({ op: 'ungroupClips', clipIds: [clipIds[0]] })).doc.tracks[2].clips.every(clip => !clip.groupId)).toBe(true)
+    await apply({ op: 'undo' }, { op: 'undo' })
+    expect(useEditorStore.getState().doc).toEqual(before.doc)
+  })
+
+  it('rolls back locked groups, unknown references and invalid fields in both modes', async () => {
+    const { commandResults } = await apply({ op: 'addText', text: 'A', at: 0 }, { op: 'addColor', color: '#123456', duration: 3 },
+      { op: 'addMarker', time: 0 })
+    const [a, b] = commandResults.map(item => item.clipId!)
+    const markerId = commandResults[2].markerId!
+    const trackId = commandResults[1].trackId!
+    const group = { op: 'groupClips', clipIds: [a, b] }
+    const groupId = (await apply(group)).commandResults[0].groupId
+    const before = useEditorStore.getState()
+    for (const action of ['apply', 'preview']) {
+      for (const command of [group, { op: 'ungroupClips', groupId }, { op: 'ungroupClips', clipIds: [a] },
+        { op: 'removeMarker', markerId: 'absent' }, { op: 'updateMarker', markerId: 'absent', patch: { time: 1 } },
+        { op: 'updateTrack', trackId: 'absent', patch: { locked: false } }, { op: 'groupClips', clipIds: [a, 'absent'] },
+        { op: 'ungroupClips', groupId: 'absent' }]) {
+        await expect(handleAgentAction(action, { commands: [
+          { op: 'updateTrack', trackId, patch: { locked: true } }, command, { op: 'removeMarker', markerId }
+        ] })).rejects.toMatchObject({ details: { index: 1, commandResults: [
+          { reason: 'rolled_back' }, { applied: false }, { reason: 'not_run' }
+        ] } })
+        expect(useEditorStore.getState()).toBe(before)
+      }
+      for (const command of [
+        { op: 'addMarker', time: -1 }, { op: 'addMarker', time: Infinity }, { op: 'addMarker', time: 1, color: 'blue' },
+        ...[{}, null, { id: 'x' }, { time: -0.1 }, { color: '#xyz' }, { label: true }].map(patch => ({ op: 'updateMarker', markerId, patch })),
+        ...[{}, { clips: [] }, { gain: 2.1 }, { gain: -1 }, { pan: -1.1 }, { pan: 2 }, { hidden: 1 }, { name: 0 },
+          { muted: 'false' }, { locked: null }].map(patch => ({ op: 'updateTrack', trackId, patch })),
+        ...[{ width: 63 }, { height: 65 }, { width: 7682 }, { height: 64.5 }, { fps: 0 }, { fps: 241 }, { fps: NaN }]
+          .map(patch => ({ op: 'setCanvas', width: 64, height: 7680, ...patch })),
+        { op: 'groupClips', clipIds: [a] }, { op: 'groupClips', clipIds: [a, a] },
+        { op: 'ungroupClips' }, { op: 'ungroupClips', groupId, clipIds: [a] }, { op: 'ungroupClips', clipIds: [] }
+      ]) {
+        await expect(handleAgentAction(action, { commands: [command] })).rejects.toMatchObject({ details: { index: 0 } })
+        expect(useEditorStore.getState()).toBe(before)
+      }
+    }
+  })
+
+  it('keeps project controls on the main timeline and validates group membership against the active sequence', async () => {
+    const doc = createProject({ name: 'Nested', width: 1920, height: 1080 })
+    doc.sequences = [{ id: 'seq', name: 'Seq' }]
+    doc.markers = [{ id: 'm', label: 'Main', time: 0 }]
+    doc.assets.push({ id: 'source', type: 'color', color: '#123456', duration: 0 })
+    const clip = { assetId: 'source', inPoint: 0, outPoint: 1, sequenceId: 'seq' }
+    doc.tracks.push({ id: 'v', kind: 'video', clips: [
+      { ...clip, id: 'a', start: 0 }, { ...clip, id: 'b', start: 1 },
+      { ...clip, id: 'c', start: 2, sequenceId: undefined },
+      { ...clip, id: 'd', start: 3, origin: { by: 'agent', accepted: true } }
+    ] })
+    useEditorStore.getState().setDoc(doc)
+    await expect(apply({ op: 'groupClips', clipIds: ['a', 'b'] })).rejects.toMatchObject({ details: { index: 0 } })
+    useEditorStore.getState().enterSequence('seq')
+    const before = useEditorStore.getState()
+    for (const command of [{ op: 'addMarker', time: 2 }, { op: 'removeMarker', markerId: 'm' },
+      { op: 'updateMarker', markerId: 'm', patch: { time: 2 } }, { op: 'setCanvas', width: 64, height: 64 }]) {
+      await expect(apply(command)).rejects.toMatchObject({ details: { commandResults: [{ reason: 'sequence_scope' }] } })
+      expect(useEditorStore.getState()).toBe(before)
+    }
+    for (const id of ['c', 'd']) await expect(apply({ op: 'groupClips', clipIds: ['a', id] })).rejects.toMatchObject({ details: { index: 0 } })
+    const grouped = await apply({ op: 'groupClips', clipIds: ['a', 'b'] })
+    expect(grouped.commandResults[0].groupId).toEqual(expect.any(String))
+    expect(useEditorStore.getState().activeSequenceId).toBe('seq')
+  })
 
   it('cuts words by inclusive index, cleans up captions, previews and undoes in one step', async () => {
     const words = ['Mi', 'pues', 'idea'].map((text, i) => ({ text, start: i, end: i + 1 }))

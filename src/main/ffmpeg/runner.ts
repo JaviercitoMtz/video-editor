@@ -1,4 +1,5 @@
 import { hardwareProfile, exportQueue } from '../services/resources'
+import { probeRenderedMedia } from '../services/render-verification'
 import { spawn } from 'child_process'
 import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
@@ -9,7 +10,10 @@ import { buildAss, visibleSubtitles } from '@shared/subtitles/ass'
 import { resolveTextFont } from '@shared/subtitles/text-style'
 import { projectDuration, type TimeRange } from '@shared/document/ops'
 import { invalidField } from '@shared/document/validation-issue'
-import { compileExportPlan, type ExportSettings, type MasterLimiterSettings } from './compile'
+import {
+  compileExportPlan, readLoudnormStats, type ExportOptions, type ExportSettings,
+  type MasterLimiterSettings, type ProgramLoudnessSettings
+} from './compile'
 import { stageLuts } from './stage-luts'
 import { ffmpegBin } from './bin-paths'
 
@@ -72,6 +76,22 @@ function validatedSettings(settings: ExportSettings | undefined): ExportSettings
       throw invalidField('export.settings.masterLimiter', 'a boolean or an object with ceilingDb, attackMs and releaseMs', settings.masterLimiter, 'Invalid export master limiter.')
     }
   }
+  let programLoudness: boolean | ProgramLoudnessSettings | undefined
+  const loudness = settings.programLoudness
+  if (loudness !== undefined) {
+    if (typeof loudness === 'boolean') {
+      programLoudness = loudness
+    } else if (loudness && typeof loudness === 'object' && !Array.isArray(loudness)) {
+      // Measurements are tied to this exact mix. Never trust caller-supplied stats.
+      programLoudness = {
+        targetI: finiteRange(loudness.targetI, -30, -5, 'programLoudness.targetI', 'integrated loudness'),
+        targetTp: finiteRange(loudness.targetTp, -9, 0, 'programLoudness.targetTp', 'true peak'),
+        targetLra: finiteRange(loudness.targetLra, 1, 20, 'programLoudness.targetLra', 'loudness range')
+      }
+    } else {
+      throw invalidField('export.settings.programLoudness', 'a boolean or an object with targetI, targetTp and targetLra', loudness, 'Invalid export program loudness.')
+    }
+  }
   return {
     encoder: settings.encoder,
     resourceMode: settings.resourceMode,
@@ -79,7 +99,8 @@ function validatedSettings(settings: ExportSettings | undefined): ExportSettings
     encodePreset: settings.encodePreset,
     scalePercent: finiteRange(settings.scalePercent, 10, 200, 'scalePercent', 'scale'),
     fps: finiteRange(settings.fps, 1, 240, 'fps', 'frame rate'),
-    masterLimiter
+    masterLimiter,
+    programLoudness
   }
 }
 
@@ -107,6 +128,49 @@ async function stageFonts(srcDir: string, work: string): Promise<boolean> {
   const files = (await fs.readdir(srcDir)).filter((f) => /\.(ttf|otf)$/i.test(f))
   for (const f of files) await fs.copyFile(join(srcDir, f), join(dest, f))
   return files.length > 0
+}
+
+function runFfmpeg(
+  work: string, args: string[], signal?: AbortSignal, onTime?: (seconds: number) => void
+): Promise<string> {
+  if (signal?.aborted) throw new Error('Export canceled')
+  return new Promise<string>((resolve, reject) => {
+    if (!ffmpegBin) return reject(new Error('ffmpeg binary not found'))
+    const proc = spawn(ffmpegBin, args, { cwd: work, windowsHide: true })
+    const onAbort = (): void => {
+      proc.kill('SIGKILL') // Windows: TerminateProcess; stops the encode immediately
+    }
+    if (signal) {
+      if (signal.aborted) proc.kill('SIGKILL')
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+    let stderr = ''
+    let progressBuffer = ''
+    proc.stderr.on('data', (chunk: Buffer) => {
+      const s = chunk.toString()
+      stderr = (stderr + s).slice(-8192)
+      if (!onTime) return
+      progressBuffer += s
+      const lines = progressBuffer.split(/\r?\n/)
+      // Only a progress key and numeric timestamp need to span reads.
+      progressBuffer = (lines.pop() ?? '').slice(-128)
+      for (const line of lines) {
+        const match = /^(?:out_time_us|out_time_ms)=(\d+)$/.exec(line.trim())
+        if (match) onTime(Number(match[1]) / 1_000_000)
+      }
+    })
+    proc.on('error', reject)
+    proc.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) {
+        reject(new Error('Export canceled'))
+      } else if (code === 0) {
+        resolve(stderr)
+      } else {
+        reject(new Error(`ffmpeg exited with code ${code}\n${stderr.slice(-1500)}`))
+      }
+    })
+  })
 }
 
 // Writes the ASS file (if any) into a temp working dir, runs ffmpeg with that
@@ -164,7 +228,7 @@ async function runExportNow(
     const exportDoc = await stageLuts(doc, work, signal)
     if (exportDoc !== doc) report(0.04, 'preparing', 'LUT de color preparadas')
 
-    const plan = compileExportPlan(exportDoc, {
+    const options: ExportOptions = {
       ...safeSettings,
       outPath: temporaryOutput,
       assFileName,
@@ -172,7 +236,8 @@ async function runExportNow(
       encoder,
       threads: hardware.threads,
       filterThreads: hardware.filterThreads
-    })
+    }
+    let plan = compileExportPlan(exportDoc, options)
     for (const path of plan.mediaPaths) {
       if (signal?.aborted) throw new Error('Export canceled')
       const file = await fs.stat(path).catch((error: NodeJS.ErrnoException) => {
@@ -186,6 +251,31 @@ async function runExportNow(
     // ffmpeg-static ships FFmpeg 6.1 on Windows. Read the graph from a
     // relative file so CreateProcess never sees it on the command line.
     const graphFile = 'filters.ffgraph'
+    if (plan.measurement) {
+      report(0.045, 'preparing', 'Midiendo sonoridad del programa…')
+      await fs.writeFile(join(work, graphFile), plan.measurement.filterGraph, 'utf8')
+      const stderr = await runFfmpeg(work, [
+        ...plan.argsBeforeGraph, '-filter_complex_script', graphFile, ...plan.measurement.argsAfterGraph
+      ], signal)
+      const stats = readLoudnormStats(stderr)
+      if (!stats) throw new Error('FFmpeg did not report program loudness')
+      const { input_i, input_lra, input_tp, input_thresh, target_offset } = stats
+      // FFmpeg 6.1 can send NaNs to AAC even in dynamic mode if the signal
+      // is silent or shorter than the integration window. Preserve that mix.
+      if (input_i === undefined) {
+        plan = compileExportPlan(exportDoc, { ...options, programLoudness: false })
+      } else if (input_i >= -99 && input_i <= 0 &&
+          input_lra !== undefined && input_lra >= 0 && input_lra <= 99 &&
+          input_tp !== undefined && Math.abs(input_tp) <= 99 &&
+          input_thresh !== undefined && input_thresh >= -99 && input_thresh <= 0 &&
+          target_offset !== undefined && Math.abs(target_offset) <= 99) {
+        const targets = typeof options.programLoudness === 'object' ? options.programLoudness : {}
+        plan = compileExportPlan(exportDoc, {
+          ...options,
+          programLoudness: { ...targets, measured: { input_i, input_lra, input_tp, input_thresh, target_offset } }
+        })
+      }
+    }
     await fs.writeFile(join(work, graphFile), plan.filterGraph, 'utf8')
     if (signal?.aborted) throw new Error('Export canceled')
     const args = [...plan.argsBeforeGraph, '-filter_complex_script', graphFile, ...plan.argsAfterGraph]
@@ -198,46 +288,19 @@ async function runExportNow(
     args.splice(args.length - 1, 0, '-progress', 'pipe:2', '-nostats')
     report(0.05, 'preparing', `${encoder === 'nvenc' ? 'NVIDIA NVENC' : 'CPU x264'} · ${hardware.threads} ${hardware.threads === 1 ? 'hilo' : 'hilos'} de CPU · ${hardware.filterThreads} ${hardware.filterThreads === 1 ? 'hilo' : 'hilos'} de composición`)
 
-    await new Promise<void>((resolve, reject) => {
-      if (!ffmpegBin) return reject(new Error('ffmpeg binary not found'))
-      const proc = spawn(ffmpegBin, args, { cwd: work, windowsHide: true })
-      const onAbort = (): void => {
-        proc.kill('SIGKILL') // Windows: TerminateProcess; stops the encode immediately
-      }
-      if (signal) {
-        if (signal.aborted) proc.kill('SIGKILL')
-        else signal.addEventListener('abort', onAbort, { once: true })
-      }
-      let stderr = ''
-      let progressBuffer = ''
-      proc.stderr.on('data', (chunk: Buffer) => {
-        const s = chunk.toString()
-        stderr = (stderr + s).slice(-1500)
-        progressBuffer += s
-        const lines = progressBuffer.split(/\r?\n/)
-        // Only a progress key and numeric timestamp need to span reads.
-        progressBuffer = (lines.pop() ?? '').slice(-128)
-        for (const line of lines) {
-          const match = /^(?:out_time_us|out_time_ms)=(\d+)$/.exec(line.trim())
-          if (!match || total <= 0) continue
-          const encodeFraction = Math.max(0, Math.min(1, Number(match[1]) / 1_000_000 / total))
-          report(0.05 + encodeFraction * 0.93, 'encoding', 'Codificando video y audio', encodeFraction)
-        }
-      })
-      proc.on('error', reject)
-      proc.on('close', (code) => {
-        signal?.removeEventListener('abort', onAbort)
-        if (signal?.aborted) {
-          reject(new Error('Export canceled'))
-        } else if (code === 0) {
-          resolve()
-        } else {
-          reject(new Error(`ffmpeg exited with code ${code}\n${stderr}`))
-        }
-      })
+    await runFfmpeg(work, args, signal, seconds => {
+      if (total <= 0) return
+      const encodeFraction = Math.max(0, Math.min(1, seconds / total))
+      report(0.05 + encodeFraction * 0.93, 'encoding', 'Codificando video y audio', encodeFraction)
     })
     if (signal?.aborted) throw new Error('Export canceled')
     report(0.99, 'finalizing', 'Finalizando archivo', 1)
+    // A successful FFmpeg exit can still leave only an MP4 header or audio.
+    if ((await fs.stat(temporaryOutput)).size === 0) throw new Error('Export produced an empty file')
+    const { streams, duration } = await probeRenderedMedia(temporaryOutput, signal)
+    if (!streams.video || !Number.isFinite(duration) || duration <= 0) {
+      throw new Error('Export produced no video with a valid duration')
+    }
     const output = await fs.open(temporaryOutput, 'r+')
     try { await output.sync() } finally { await output.close() }
     if (signal?.aborted) throw new Error('Export canceled')
@@ -285,11 +348,35 @@ async function protectExportSources(doc: ProjectDocument, outPath: string): Prom
   }
 }
 
+export function validatedExportRange(value: unknown, field = 'export.range'): TimeRange | undefined {
+  if (value === undefined) return
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidField(field, 'an object with start and end times in seconds', value)
+  }
+  const { start, end } = value as Partial<TimeRange>
+  if (typeof start !== 'number' || !Number.isFinite(start) || start < 0) {
+    throw invalidField(`${field}.start`, 'a finite number >= 0 seconds', start)
+  }
+  if (typeof end !== 'number' || !Number.isFinite(end) || end <= start) {
+    throw invalidField(`${field}.end`, 'a finite number greater than start', end)
+  }
+  return { start, end }
+}
+
 export async function runExport(
   doc: ProjectDocument, outPath: string, onProgress?: ProgressFn, signal?: AbortSignal,
   settings?: ExportSettings, range?: TimeRange
 ): Promise<void> {
   validatedSettings(settings)
+  range = validatedExportRange(range)
+  if (range) {
+    const duration = projectDuration(doc)
+    const end = Math.min(range.end, duration)
+    if (end <= range.start) {
+      throw invalidField('export.range', `a range overlapping the project (0 to ${duration} seconds)`, range)
+    }
+    range = { start: range.start, end }
+  }
   onProgress?.(0, { stage: 'preparing', fraction: 0, detail: 'Esperando turno de render…' })
   return exportQueue.run(async () => {
     await protectExportSources(doc, outPath)

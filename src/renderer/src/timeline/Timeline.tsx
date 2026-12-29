@@ -1,3 +1,4 @@
+import { applyToClip } from './EdgeControls'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { AnyClip, Asset, ClipEffect } from '@shared/types/document'
 import { clipTimelineDuration, clipTimelineEnd, findClip, freeMediaTrack, projectDuration, projectSequenceView } from '@shared/document/ops'
@@ -82,7 +83,12 @@ function splitAndAnnounce(clipId: string): void {
 function removeAndAnnounce(ripple: boolean): void {
   const st = useEditorStore.getState()
   const before = st.doc
-  const count = st.selectedClipIds.length || (st.selectedClipId ? 1 : 0)
+  const selected = st.selectedClipIds.length ? st.selectedClipIds : st.selectedClipId ? [st.selectedClipId] : []
+  const count = selected.filter(id => {
+    const clip = findClip(before, id)?.clip
+    return clip && (!st.activeSequenceId || clip.sequenceId === st.activeSequenceId)
+  }).length
+  if (!count) return
   st.removeSelection(ripple)
   if (useEditorStore.getState().doc === before) return
   announce(`${count > 1 ? `${clipCount(count)} borrados` : 'Clip borrado'}${ripple ? ' y hueco cerrado' : ''}`)
@@ -171,7 +177,7 @@ function CutControls({ clip, onTrim }: { clip: AnyClip | undefined; onTrim: (sid
   )
 }
 
-export function Timeline() {
+export function Timeline({ grip }: { grip?: React.ReactNode } = {}) {
   const doc = useEditorStore((s) => s.doc)
   const tracks = doc.tracks
   const assets = doc.assets
@@ -395,19 +401,69 @@ export function Timeline() {
     }
   }, [])
 
-  function mediaDrop(e: React.DragEvent, asset: Asset) {
+  function dropPosition(e: React.DragEvent) {
     const laneId = document.elementFromPoint(e.clientX, e.clientY)
       ?.closest<HTMLElement>('[data-timeline-track-id]')?.dataset.timelineTrackId
     const el = scrollRef.current
-    if (!el || !laneId) return
+    if (!el) return
     const x = e.clientX - el.getBoundingClientRect().left + el.scrollLeft - headerWidth
-    const { trackKind, clip } = makeClipForAsset(asset, Math.max(0, pxToTime(x, pps)))
-    const target = nearestMediaLane(lanes, trackKind, laneId)
+    return { laneId, start: Math.max(0, pxToTime(x, pps)) }
+  }
+
+  function mediaDrop(e: React.DragEvent, asset: Asset) {
+    const position = dropPosition(e)
+    if (!position?.laneId) return
+    const { trackKind, clip } = makeClipForAsset(asset, position.start)
+    const target = nearestMediaLane(lanes, trackKind, position.laneId)
     return { trackKind, clip, target }
+  }
+
+  async function dropFiles(files: File[], start: number, laneId?: string): Promise<void> {
+    const before = useEditorStore.getState()
+    const notify = (message: string | null): void =>
+      useEditorStore.setState({ timelineEditError: message, moveFeedback: null })
+    try {
+      const { assets: imported, warning } = await window.api.importDropped(files)
+      const state = useEditorStore.getState()
+      if (state.documentSession !== before.documentSession) return
+      if (state.activeSequenceId !== before.activeSequenceId || state.doc.tracks !== before.doc.tracks ||
+          state.placementMode !== before.placementMode || state.gestureBase) {
+        notify('La línea de tiempo cambió durante la importación. Vuelve a soltar los archivos.')
+        return
+      }
+      if (!imported.length) return notify(warning)
+      imported.forEach(state.addAsset)
+      let cursor = start
+      let failed = 0
+      // Keep all imported media in the bin when undoing the drop.
+      state.beginGesture()
+      try {
+        for (const asset of imported) {
+          const { trackKind, clip } = makeClipForAsset(asset, cursor)
+          const target = laneId ? nearestMediaLane(lanes, trackKind, laneId)
+            : mediaTarget(tracks, trackKind, state.selectedClipId, state.mediaTargets)
+          const previous = useEditorStore.getState().doc
+          placeClip(target?.id, clip)
+          if (useEditorStore.getState().doc === previous) failed++
+          else cursor = clipTimelineEnd(clip)
+        }
+      } finally {
+        state.endGesture()
+      }
+      const placement = failed ? `Medios que solo se añadieron a la biblioteca: ${failed}. Revisa las pistas bloqueadas.` : null
+      notify([warning, placement].filter(Boolean).join(' ') || null)
+    } catch {
+      notify('No se pudieron importar los archivos. Comprueba que sean medios válidos y accesibles.')
+    }
   }
 
   const dragOver = (e: React.DragEvent): void => {
     if (e.dataTransfer.types.includes(EFFECT_DRAG_MIME)) e.preventDefault()
+    if (e.dataTransfer.types.includes('Files') && !e.dataTransfer.types.includes(ASSET_DRAG_MIME)) {
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      return
+    }
     if (!e.dataTransfer.types.includes(ASSET_DRAG_MIME)) return
     const asset = assets.find(a => a.id === draggedAssetId)
     const drop = asset && mediaDrop(e, asset)
@@ -427,7 +483,13 @@ export function Timeline() {
       const el = scrollRef.current
       if (!el) return
       try {
-        const payload = JSON.parse(effectJson) as { effect: ClipEffect; duration: number }
+        const payload = JSON.parse(effectJson) as { edge?: string; effect: ClipEffect; duration: number }
+        const id = (e.target as Element).closest<HTMLElement>('[data-clip-id]')?.dataset.clipId
+        if (id || payload.edge) {
+          const message = id ? applyToClip(id, payload) : 'Suelta la transición sobre un clip.'
+          useEditorStore.setState({ timelineEditError: message || null, moveFeedback: null })
+          return
+        }
         const rect = el.getBoundingClientRect()
         const timelineX = e.clientX - rect.left + el.scrollLeft - headerWidth
         addEffect(payload.effect, Math.max(0, pxToTime(timelineX, pps)), payload.duration)
@@ -437,6 +499,12 @@ export function Timeline() {
       return
     }
     const assetId = e.dataTransfer.getData(ASSET_DRAG_MIME)
+    if (!assetId && e.dataTransfer.files.length) {
+      e.preventDefault()
+      const position = dropPosition(e)
+      if (position) void dropFiles(Array.from(e.dataTransfer.files), position.start, position.laneId)
+      return
+    }
     if (!assetId) return
     e.preventDefault()
     const asset = assets.find((a) => a.id === assetId)
@@ -500,7 +568,9 @@ export function Timeline() {
         } else {
           st.trim(clip.id, 'out', st.playhead - end, assetDuration)
         }
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedClipId) {
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && st.selectedClipId) {
+        const clip = findClip(st.doc, st.selectedClipId)?.clip
+        if (!clip || (st.activeSequenceId && clip.sequenceId !== st.activeSequenceId)) return
         e.preventDefault()
         // From a focused clip the focus goes to its neighbour, so it stays in
         // the timeline (the removed clip's node disappears).
@@ -717,6 +787,7 @@ export function Timeline() {
         label="Herramientas de la línea de tiempo"
         className="h-11 shrink-0 overflow-x-auto overflow-y-hidden border-b border-line bg-bg1 px-2"
       >
+        {grip}
         <ToolGroup compact={compact} />
         <ToolbarSeparator />
         <CutControls clip={selectedClip} onTrim={trimToPlayhead} />

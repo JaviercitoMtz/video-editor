@@ -408,11 +408,18 @@ async function exportAndLayout({ profile, template }) {
     await useSession(async (app, page) => {
       await replace(api, portrait)
       await heightIs(page, 55)
-      assert.equal(await width(page).getAttribute('aria-valuenow'), '420')
-      assert.equal(await page.getByRole('separator', { name: 'Ancho de Propiedades' }).getAttribute('aria-valuenow'), '420')
+      // Vertical canvases auto-dock the viewer to the left with its own splitter.
+      await page.getByRole('separator', { name: 'Ancho del visor' }).waitFor()
       await timeline(page).press('ArrowDown')
       await heightIs(page, 53)
+      // Horizontal canvases stay centered and preserve legacy panel & Properties widths.
+      await replace(api, project(1920, 1080))
+      await heightIs(page, 55)
+      assert.equal(await width(page).getAttribute('aria-valuenow'), '420')
+      assert.equal(await page.getByRole('separator', { name: 'Ancho de Propiedades' }).getAttribute('aria-valuenow'), '420')
       await width(page).press('ArrowLeft')
+      await replace(api, portrait)
+      await heightIs(page, 53)
       await finishExport(app, page, 'after-cancel-restart', () => quick(page), [1080, 1350])
 
       const cases = [
@@ -454,10 +461,11 @@ async function exportAndLayout({ profile, template }) {
     await useSession(async (app, page) => {
       await replace(api, portrait)
       await heightIs(page, 53)
-      assert.equal(await width(page).getAttribute('aria-valuenow'), '404')
+      await page.getByRole('separator', { name: 'Ancho del visor' }).waitFor()
       await finishExport(app, page, 'confirmed-after-restart', () => quick(page), [810, 1012])
       await replace(api, project(1920, 1080))
       await heightIs(page, 57)
+      assert.equal(await width(page).getAttribute('aria-valuenow'), '404')
     })
     return { exportCancellation: true, exportSizeChecks: 15, layoutRestart: true }
   } finally {

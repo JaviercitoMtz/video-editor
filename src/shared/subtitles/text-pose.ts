@@ -53,5 +53,5 @@ export function textLayerPose(clip: TextClip, playhead: number, canvas: Pick<Can
   const px = (s.x + motion.dx) * canvas.width
   const py = (s.y + motion.dy) * canvas.height + offsetY
   const lineHeight = s.fontSize * (animIn === 'reel-title' ? 1.02 : 1.2)
-  return { alpha, scale, typewriter, px, py, lineHeight }
+  return { alpha, scale, typewriter, px, py, lineHeight, rotation: motion.rotation ?? 0 }
 }

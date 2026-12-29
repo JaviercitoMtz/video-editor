@@ -1,8 +1,59 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createProject } from '@shared/document/ops'
-import { PlaybackController } from './PlaybackController'
+import { PlaybackController, subscribeTrackLevels } from './PlaybackController'
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('samples post-pan signals only while subscribed and clears the meters on pause', () => {
+  let frame: FrameRequestCallback
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { frame = cb; return 1 })
+  vi.stubGlobal('cancelAnimationFrame', vi.fn())
+  vi.stubGlobal('performance', { now: () => 0 })
+  vi.stubGlobal('document', { createElement: () => ({ paused: true, dataset: {}, play: async () => {} }) })
+  const node = () => ({ connect: vi.fn(), disconnect: vi.fn(), frequency: {}, Q: {}, gain: {}, pan: {},
+    threshold: {}, ratio: {}, attack: {}, release: {} })
+  const read = vi.fn((data: Float32Array) => { data[0] = -0.5 })
+  const createAnalyser = vi.fn(() => ({ ...node(), fftSize: 2048, getFloatTimeDomainData: read }))
+  vi.stubGlobal('AudioContext', class {
+    createMediaElementSource = node
+    createBiquadFilter = node
+    createDynamicsCompressor = node
+    createGain = node
+    createStereoPanner = node
+    createAnalyser = createAnalyser
+    async resume() {}
+    async close() {}
+  })
+  const player = new PlaybackController({ onAdvance: vi.fn(), onEnded: vi.fn() })
+  player.attach({ getContext: () => null, dataset: {} } as unknown as HTMLCanvasElement)
+  const doc = createProject({ name: 'Meter', width: 480, height: 270, fps: 30 })
+  doc.assets = [{ id: 'source', type: 'audio', path: 'C:/sample.wav', duration: 3 }]
+  doc.tracks = [{ id: 'track', kind: 'audio', clips: [
+    { id: 'voice', assetId: 'source', start: 0, inPoint: 0, outPoint: 3, volume: 1, muted: false }
+  ] }]
+  player.setDoc(doc)
+  player.play()
+  frame!(100)
+  expect(createAnalyser).not.toHaveBeenCalled()
+  const listen = vi.fn()
+  const unsubscribe = subscribeTrackLevels(listen)
+  try {
+    frame!(200)
+    expect(createAnalyser).toHaveBeenCalledTimes(2)
+    expect(listen).toHaveBeenLastCalledWith({ tracks: { track: 0.5 }, master: 0.5 })
+    player.pause()
+    expect(listen).toHaveBeenLastCalledWith({ tracks: {}, master: 0 })
+    player.play()
+    frame!(300)
+    unsubscribe()
+    read.mockClear()
+    frame!(400)
+    expect(read).not.toHaveBeenCalled()
+  } finally {
+    unsubscribe()
+    player.dispose()
+  }
+})
 
 it('draws native filters in timeline order, ignoring hidden and expired FX even on a black gap', () => {
   const filters: string[] = []

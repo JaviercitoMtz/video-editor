@@ -1,3 +1,4 @@
+import { useDock } from './useDock'
 import { useCallback, useEffect, useState } from 'react'
 import { TopBar } from './TopBar'
 import { MediaPanel } from '@renderer/panels/MediaBin'
@@ -270,6 +271,61 @@ export function Layout() {
 
   const panelOpen = leftOpen && !viewerOnly
   const propertiesOpen = rightOpen && !viewerOnly
+  const vertical = useEditorStore((s) => s.doc.canvas.height > s.doc.canvas.width)
+  const { settings, update, grip, overlay } = useDock(vertical)
+  const dock = viewerOnly ? 'center' : (settings.dock ?? (vertical ? 'left' : 'center'))
+  const side = dock !== 'center'
+  const above = settings.above && !viewerOnly
+  const flip = settings.flipped
+  const maxWidth = Math.max(280, viewport.width - Math.max(390, (panelOpen ? 260 : RAIL) + (propertiesOpen ? 265 : 0)) - 3)
+  const viewerWidth = clamp(settings.width ?? Math.max(420, Math.round((viewport.height - 145) * 0.5625 + 34)), 280, maxWidth)
+  const space = viewport.width - viewerWidth - 2
+  const panelMin = panelOpen ? Math.min(280, space * 0.48) : RAIL
+  const panelMax = Math.max(panelMin, space - 255)
+  const panelWidth = panelOpen ? clamp(space * (settings.split ?? 0.45), panelMin, panelMax) : RAIL
+  const areas = flip ? ['props', 'media'] : ['media', 'props']
+  areas.splice(dock === 'left' ? 0 : dock === 'right' ? 2 : 1, 0, 'preview')
+  const col = (name: string) => 1 + areas.indexOf(name) * 2
+  const previewCol = col('preview')
+  const group = side ? (dock === 'left' ? '3 / 6' : '1 / 4') : '1 / 6'
+  const row = above ? 3 : 1
+  const widths: Record<string, string> = {
+    preview: side ? `${viewerWidth}px` : 'minmax(0,1fr)',
+    media: side ? (propertiesOpen ? `${panelWidth}px` : 'minmax(0,1fr)') : `${panelOpen ? left + RAIL : RAIL}px`,
+    props: propertiesOpen ? (side ? 'minmax(0,1fr)' : `${rightShown}px`) : '0px'
+  }
+  const workspace = viewerOnly
+    ? { gridTemplateColumns: '1fr', gridTemplateRows: '1fr' }
+    : {
+        gridTemplateColumns: areas.map((a) => widths[a]).join(' 1px '),
+        gridTemplateRows: above ? `${timeline}vh 1px minmax(0,1fr)` : `minmax(0,1fr) 1px ${timeline}vh`
+      }
+  const resize = (
+    column: number,
+    label: string,
+    value: number,
+    min: number,
+    max: number,
+    direction: number,
+    change: (n: number) => void
+  ) => (
+    <div
+      className="flex min-w-0"
+      style={{ gridColumn: column, gridRow: side && column === (dock === 'left' ? 2 : 4) ? '1 / 4' : row }}
+    >
+      <Splitter
+        label={label}
+        orientation="vertical"
+        value={value}
+        min={min}
+        max={max}
+        step={16}
+        valueText={`${Math.round(value)} píxeles`}
+        fromDrag={(start, delta) => start + direction * delta}
+        onChange={change}
+      />
+    </div>
+  )
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-bg0 text-tx1">
@@ -277,39 +333,30 @@ export function Layout() {
         Saltar a la línea de tiempo
       </a>
       <TopBar />
-      <div className="relative flex min-h-0 flex-1">
+      <div className="relative grid min-h-0 flex-1 overflow-hidden" data-workspace="" style={workspace}>
         {!viewerOnly && (
-          <aside aria-label="Paneles" className="flex min-w-0 shrink-0">
+          <aside aria-label="Paneles" style={{ gridColumn: col('media'), gridRow: row }} className="flex min-h-0 min-w-0 overflow-hidden">
             <PanelRail active={panel} open={panelOpen} onSelect={onRail} />
             {panelOpen && (
               <div
                 role="tabpanel"
                 id={PANEL_BODY_ID}
                 aria-labelledby={railTabId(panel)}
-                style={{ width: left }}
-                className="min-w-0 shrink-0 bg-bg1"
+                className="flex min-w-0 flex-1 flex-col bg-bg1"
               >
-                <ActivePanel id={panel} source={source} />
+                <div className="flex h-7 shrink-0 items-center border-b border-line px-1">{grip('paneles', true)}</div>
+                <div className="min-h-0 flex-1 overflow-hidden">
+                  <ActivePanel id={panel} source={source} />
+                </div>
               </div>
             )}
           </aside>
         )}
-        {panelOpen && (
-          <Splitter
-            label="Ancho del panel"
-            orientation="vertical"
-            value={left}
-            min={LEFT.min}
-            max={leftMax}
-            step={16}
-            valueText={`${Math.round(left)} píxeles`}
-            fromDrag={(start, delta) => start + delta}
-            onChange={(value) => {
-              setLeftWidth(value)
-            }}
-          />
-        )}
-        <main id="preview" aria-label="Visor" className="flex min-w-0 flex-1 flex-col bg-bg0">
+        {side && resize(dock === 'left' ? 2 : 4, 'Ancho del visor', viewerWidth, 280, maxWidth, dock === 'left' ? 1 : -1, (width) => update({ width }))}
+        {side && panelOpen && propertiesOpen && resize(dock === 'left' ? 4 : 2, 'Ancho del panel', panelWidth, panelMin, panelMax, flip ? -1 : 1, (n) => update({ split: n / space }))}
+        {!side && panelOpen && resize(flip ? 4 : 2, 'Ancho del panel', left, LEFT.min, leftMax, flip ? -1 : 1, setLeftWidth)}
+        {!side && propertiesOpen && resize(flip ? 2 : 4, 'Ancho de Propiedades', rightShown, RIGHT.min, rightMax, flip ? 1 : -1, setRightWidth)}
+        <main id="preview" style={{ gridColumn: viewerOnly ? 1 : previewCol, gridRow: side ? '1 / 4' : row, minHeight: 0 }} aria-label="Visor" className="flex min-w-0 flex-1 flex-col bg-bg0">
           <div className="flex h-10 shrink-0 items-center gap-1 px-2">
             {!viewerOnly && (
               <IconButton
@@ -320,6 +367,21 @@ export function Layout() {
                 shortcut="Ctrl+B"
                 onClick={toggleLeft}
               />
+            )}
+            {!viewerOnly && grip('visor', !side || viewerWidth > 410)}
+            {!viewerOnly && (
+              <select
+                aria-label="Posición del visor"
+                title="Posición del visor"
+                className="min-w-0 rounded bg-bg1 px-1 py-1 text-label text-tx2"
+                value={settings.dock ?? 'auto'}
+                onChange={(e) => update({ dock: e.target.value === 'auto' ? undefined : (e.target.value as 'left' | 'center' | 'right') })}
+              >
+                <option value="auto">Auto</option>
+                <option value="left">Izquierda</option>
+                <option value="center">Centro</option>
+                <option value="right">Derecha</option>
+              </select>
             )}
             <span className="min-w-0 flex-1" />
             <Button
@@ -348,51 +410,42 @@ export function Layout() {
           </div>
         </main>
         {propertiesOpen && (
-          <>
+          <aside aria-label="Propiedades" style={{ gridColumn: col('props'), gridRow: row }} className="flex min-h-0 min-w-0 flex-col bg-bg1">
+            <div className="flex h-7 shrink-0 items-center border-b border-line px-1">{grip('propiedades', true)}</div>
+            <div className="properties-pane min-h-0 flex-1 overflow-y-auto">
+              <Properties />
+            </div>
+          </aside>
+        )}
+        {!viewerOnly && (
+          <div style={{ gridColumn: group, gridRow: 2 }}>
             <Splitter
-              label="Ancho de Propiedades"
-              orientation="vertical"
-              value={rightShown}
-              min={RIGHT.min}
-              max={rightMax}
-              step={16}
-              valueText={`${Math.round(rightShown)} píxeles`}
-              fromDrag={(start, delta) => start - delta}
+              label="Altura de la línea de tiempo"
+              orientation="horizontal"
+              value={timeline}
+              min={limits.min}
+              max={limits.max}
+              step={2}
+              valueText={`${Math.round(timeline)} % de la altura`}
+              fromDrag={(start, delta) => start + (above ? 1 : -1) * (delta / Math.max(1, viewport.height)) * 100}
               onChange={(value) => {
-                setRightWidth(value)
+                setTimelineVh((current) => ({ ...current, [timelineKey]: value }))
               }}
             />
-            <aside aria-label="Propiedades" style={{ width: rightShown }} className="properties-pane min-w-0 shrink-0 overflow-y-auto bg-bg1">
-              <Properties />
-            </aside>
-          </>
+          </div>
         )}
+        <section
+          hidden={viewerOnly}
+          id="timeline"
+          aria-label="Línea de tiempo"
+          tabIndex={-1}
+          style={{ gridColumn: group, gridRow: above ? 1 : 3, minWidth: 0, minHeight: 0 }}
+          className="shrink-0 bg-bg1"
+        >
+          <Timeline grip={grip('linea')} />
+        </section>
+        {overlay}
       </div>
-      {!viewerOnly && (
-        <Splitter
-          label="Altura de la línea de tiempo"
-          orientation="horizontal"
-          value={timeline}
-          min={limits.min}
-          max={limits.max}
-          step={2}
-          valueText={`${Math.round(timeline)} % de la altura`}
-          fromDrag={(start, delta) => start - (delta / Math.max(1, viewport.height)) * 100}
-          onChange={(value) => {
-            setTimelineVh((current) => ({ ...current, [timelineKey]: value }))
-          }}
-        />
-      )}
-      <section
-        hidden={viewerOnly}
-        id="timeline"
-        aria-label="Línea de tiempo"
-        tabIndex={-1}
-        style={{ height: `${timeline}vh` }}
-        className="shrink-0 bg-bg1"
-      >
-        <Timeline />
-      </section>
       <Announcer />
     </div>
   )

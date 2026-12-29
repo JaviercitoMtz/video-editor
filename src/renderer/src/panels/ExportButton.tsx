@@ -1,13 +1,16 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useEditorStore } from '@renderer/store/editor-store'
-import { projectDuration } from '@shared/document/ops'
+import { projectDuration, projectSequenceView } from '@shared/document/ops'
 import { EXPORT_QUALITY } from '@shared/export-quality'
 import { exportSize } from '@shared/export-size'
 import { Button, Dialog, Field, IconButton, Segmented, Select, Tooltip } from '@renderer/ui'
 import { IconCerrar, IconDesplegar, IconError, IconExportar, IconPlegar } from '@renderer/ui/icons'
 import { useAppAction } from '@renderer/app/editor-events'
+import { markerItems, rangeItem, sequenceDurations, sequenceItems, type QueueItem } from './export-batch'
 
 type Quality = keyof typeof EXPORT_QUALITY
+type Scope = 'project' | 'range' | 'sequence' | 'batch'
+type Row = QueueItem & { id: number }
 type Encoder = 'auto' | 'software' | 'nvenc'
 type ResourceMode = 'balanced' | 'performance'
 
@@ -19,9 +22,14 @@ interface ExportChoices {
   encoder: Encoder
   resourceMode: ResourceMode
   masterLimiter: boolean
+  programLoudness: boolean
+  targetI: -14 | -16
 }
 
-const DEFAULTS: ExportChoices = { quality: 'medium', scalePercent: 100, fps: 0, encoder: 'auto', resourceMode: 'balanced', masterLimiter: true }
+const DEFAULTS: ExportChoices = {
+  quality: 'medium', scalePercent: 100, fps: 0, encoder: 'auto', resourceMode: 'balanced',
+  masterLimiter: true, programLoudness: false, targetI: -14
+}
 const STORAGE_KEY = 'editor.exportSettings'
 
 const QUALITY: { value: Quality; label: string; help: string }[] = [
@@ -44,7 +52,9 @@ function loadChoices(): ExportChoices {
       fps: pick('fps', [0, 24, 30, 60]),
       encoder: pick('encoder', ['auto', 'software', 'nvenc']),
       resourceMode: pick('resourceMode', ['balanced', 'performance']),
-      masterLimiter: pick('masterLimiter', [true, false])
+      masterLimiter: pick('masterLimiter', [true, false]),
+      programLoudness: pick('programLoudness', [true, false]),
+      targetI: pick('targetI', [-14, -16])
     }
   } catch {
     return DEFAULTS
@@ -55,6 +65,18 @@ function saveChoices(choices: ExportChoices): void {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(choices)) } catch { /* defaults next time */ }
 }
 
+function exportSettings(settings: ExportChoices, item?: QueueItem) {
+  return {
+    encoder: settings.encoder,
+    resourceMode: settings.resourceMode,
+    ...EXPORT_QUALITY[item?.quality ?? settings.quality],
+    scalePercent: item?.scalePercent ?? settings.scalePercent,
+    fps: settings.fps || undefined,
+    masterLimiter: settings.masterLimiter,
+    ...(settings.programLoudness && { programLoudness: { targetI: settings.targetI } })
+  }
+}
+
 /**
  * «Exportar» in the top bar: opens a short dialog (destination, quality and the
  * format deduced from the project, with «Avanzado» folded). Ctrl+E exports at
@@ -63,6 +85,13 @@ function saveChoices(choices: ExportChoices): void {
  */
 export function ExportButton() {
   const doc = useEditorStore((s) => s.doc)
+  const session = useEditorStore((s) => s.documentSession)
+  const activeSequenceId = useEditorStore((s) => s.activeSequenceId)
+  const editIn = useEditorStore((s) => s.editIn)
+  const editOut = useEditorStore((s) => s.editOut)
+  const [scope, setScope] = useState<Scope>('project')
+  const [queue, setQueue] = useState<Row[]>([])
+  const nextId = useRef(0)
   const [progress, setProgress] = useState<number | null>(null)
   const [progressDetail, setProgressDetail] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -76,7 +105,26 @@ export function ExportButton() {
   const exportingRef = useRef(false)
   const confirmRef = useRef<HTMLButtonElement>(null)
 
-  const hasContent = projectDuration(doc) > 0
+  const duration = projectDuration(doc)
+  const hasContent = duration > 0
+  const durations = useMemo(() => open ? sequenceDurations(doc) : new Map<string, number>(), [open, doc])
+  const activeDuration = activeSequenceId ? durations.get(activeSequenceId) ?? 0 : duration
+  const current = rangeItem(editIn, editOut, activeDuration, activeSequenceId)
+  const batch = scope === 'batch'
+  const markers = useMemo(() => open && batch ? markerItems(doc.markers ?? [], duration) : [], [open, batch, doc, duration])
+  const sequences = open && batch ? sequenceItems(doc, durations) : []
+  const valid = (item: QueueItem): boolean => {
+    const end = item.sequenceId ? durations.get(item.sequenceId) : duration
+    return !!end && (!item.range || item.range.end <= end + 1e-6)
+  }
+  const ready = batch ? queue.length > 0 && queue.every(valid) :
+    scope === 'range' ? !!current : scope === 'sequence' ? !!activeSequenceId && !!activeDuration : hasContent
+  const append = (items: QueueItem[]): void => {
+    const rows = items.map(item => ({ ...item, id: nextId.current++ }))
+    setQueue(previous => [...previous, ...rows])
+  }
+  const updateRow = (id: number, patch: Partial<Pick<Row, 'quality' | 'scalePercent'>>): void =>
+    setQueue(rows => rows.map(row => row.id === id ? { ...row, ...patch } : row))
   const exporting = progress !== null
   const projectFps = doc.canvas.fps
   const { width: outWidth, height: outHeight } = exportSize(doc.canvas, choices.scalePercent)
@@ -85,9 +133,16 @@ export function ExportButton() {
   const openDialog = (): void => {
     if (!hasContent || exportingRef.current) return
     setChoices(confirmed.current)
+    setScope('project')
     setAdvanced(false)
     setOpen(true)
   }
+
+  // Keep pending ranges when closing to mark another I–O pair, never across projects.
+  useEffect(() => {
+    setQueue([])
+    setOpen(false)
+  }, [session])
 
   useEffect(() => {
     if (!open) return
@@ -103,26 +158,29 @@ export function ExportButton() {
     })
   }, [])
 
-  const run = async (settings: ExportChoices): Promise<void> => {
-    if (exportingRef.current) return
+  const run = async (settings: ExportChoices, target: Scope = 'project'): Promise<void> => {
+    if (exportingRef.current || (target !== 'project' && !ready)) return
     exportingRef.current = true
     setError(null)
     setOpen(false)
     setProgress(0)
     try {
-      const res = await window.api.exportVideo(useEditorStore.getState().doc, {
-        encoder: settings.encoder,
-        resourceMode: settings.resourceMode,
-        ...EXPORT_QUALITY[settings.quality],
-        scalePercent: settings.scalePercent,
-        fps: settings.fps || undefined,
-        masterLimiter: settings.masterLimiter
-      }, () => {
+      const remember = (): void => {
         confirmed.current = settings
         saveChoices(settings)
-      })
+      }
+      const source = useEditorStore.getState().doc
+      const res = target === 'batch'
+        ? await window.api.exportBatch(source, queue.map(item => ({
+            fileName: item.fileName, sequenceId: item.sequenceId, range: item.range, settings: exportSettings(settings, item)
+          })))
+        : await window.api.exportVideo(
+            target === 'project' ? source : projectSequenceView(source, activeSequenceId),
+            exportSettings(settings), remember, target === 'range' ? current?.range : undefined
+          )
       if ('canceled' in res) return
       if (!res.ok) setError(res.error)
+      else if (target === 'batch') remember()
     } catch (exportError) {
       setError(exportError instanceof Error ? exportError.message : String(exportError))
     } finally {
@@ -183,7 +241,7 @@ export function ExportButton() {
             >
               <div className="h-full rounded-full bg-pri" style={{ width: `${percent}%` }} />
             </div>
-            {progressDetail && <span className="sr-only">{progressDetail}</span>}
+            {progressDetail && <span title={progressDetail} className="truncate text-label text-tx2">{progressDetail}</span>}
           </div>
           <IconButton icon={IconCerrar} label="Cancelar exportación" size="sm" onClick={() => void window.api.cancelExport()} />
         </div>
@@ -205,21 +263,78 @@ export function ExportButton() {
         onClose={() => setOpen(false)}
         title="Exportar"
         initialFocus={confirmRef}
-        description="Crea un archivo MP4 con todo lo que hay en la línea de tiempo."
+        description="Exporta el proyecto o guarda cada tramo en un MP4 independiente."
         footer={
           <>
             <Button variant="ghost" onClick={() => setOpen(false)}>Cancelar</Button>
-            <Button ref={confirmRef} variant="primary" icon={IconExportar} onClick={() => void run(choices)}>Elegir destino y exportar</Button>
+            <Button ref={confirmRef} variant="primary" icon={IconExportar} disabled={!ready} onClick={() => void run(choices, scope)}>
+              {batch ? 'Elegir carpeta y exportar' : 'Elegir destino y exportar'}
+            </Button>
           </>
         }
       >
         <div className="flex flex-col gap-4">
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 rounded-lg border border-line bg-bg2 px-3 py-2.5">
             <dt className="text-label text-tx3">Destino</dt>
-            <dd className="text-body text-tx1">Eliges la carpeta y el nombre en el paso siguiente.</dd>
+            <dd className="text-body text-tx1">{batch ? 'Elige una carpeta para todos los archivos.' : 'Eliges la carpeta y el nombre en el paso siguiente.'}</dd>
             <dt className="text-label text-tx3">Formato</dt>
             <dd className="text-body tabular-nums text-tx1">MP4 · H.264 · {outWidth}×{outHeight} · {outFps} fps</dd>
           </dl>
+          <Field label="Alcance" help={scope === 'range' && current ? current.fileName.slice(0, -4) : undefined}>
+            {(p) => (
+              <Select {...p} value={scope} onChange={e => setScope(e.target.value as Scope)}>
+                <option value="project">Proyecto completo</option>
+                {current && <option value="range">Rango Entrada–Salida</option>}
+                {!!activeSequenceId && !!activeDuration && <option value="sequence">Secuencia activa</option>}
+                <option value="batch">Cola de tramos…</option>
+              </Select>
+            )}
+          </Field>
+          {batch && (
+            <section aria-label="Cola de exportación" className="flex flex-col gap-2 rounded-lg border border-line bg-bg2 p-3">
+              <h3 className="text-body font-medium text-tx1">Cola de exportación</h3>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" disabled={!current} disabledReason="Marca la entrada con I y la salida con O."
+                  onClick={() => current && append([current])}>Añadir I–O</Button>
+                <Button size="sm" disabled={!markers.length} disabledReason="Coloca dos marcadores en el proyecto."
+                  onClick={() => append(markers)}>Entre marcadores ({markers.length})</Button>
+                <Button size="sm" disabled={!sequences.length} disabledReason="Crea una secuencia con clips."
+                  onClick={() => append(sequences)}>Todas las secuencias ({sequences.length})</Button>
+              </div>
+              <p role="status" className="text-label text-tx2">
+                {queue.length ? `${queue.length} en cola. Cada archivo usa los ajustes generales salvo que elijas otros.`
+                  : 'Añade tramos. Puedes cerrar este diálogo para marcar otro rango sin perder la cola.'}
+              </p>
+              <ol className="flex flex-col gap-2">
+                {queue.map((row, index) => (
+                  <li key={row.id} className="flex min-w-0 flex-col gap-1 border-t border-line pt-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="min-w-0 text-body text-tx1 [overflow-wrap:anywhere]">{index + 1}. {row.fileName}</span>
+                      <IconButton size="sm" icon={IconCerrar} label={`Quitar ${index + 1}. ${row.fileName}`}
+                        onClick={() => setQueue(rows => rows.filter(item => item.id !== row.id))} />
+                    </div>
+                    {!valid(row) && <p className="text-label text-danger">Quita este tramo. Ya no está disponible.</p>}
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <Field label={<>Calidad<span className="sr-only"> del archivo {index + 1}</span></>}>
+                        {p => <Select {...p} size="sm" value={row.quality ?? ''}
+                          onChange={e => updateRow(row.id, { quality: (e.target.value || undefined) as Quality | undefined })}>
+                          <option value="">General ({QUALITY.find(q => q.value === choices.quality)?.label})</option>
+                          {QUALITY.map(q => <option key={q.value} value={q.value}>{q.label}</option>)}
+                        </Select>}
+                      </Field>
+                      <Field label={<>Escala<span className="sr-only"> del archivo {index + 1}</span></>}>
+                        {p => <Select {...p} size="sm" value={row.scalePercent ?? ''}
+                          onChange={e => updateRow(row.id, { scalePercent: Number(e.target.value) || undefined })}>
+                          <option value="">General ({choices.scalePercent} %)</option>
+                          {[100, 75, 50].map(s => <option key={s} value={s}>{s} %</option>)}
+                        </Select>}
+                      </Field>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
           <div className="flex flex-col gap-1.5">
             <span aria-hidden="true" className="text-label text-tx2">Calidad</span>
             <Segmented
@@ -282,6 +397,24 @@ export function ExportButton() {
                       <option value={24}>24 fps</option>
                       <option value={30}>30 fps</option>
                       <option value={60}>60 fps</option>
+                    </Select>
+                  )}
+                </Field>
+                <label className="flex items-center gap-2.5 text-body font-medium text-tx1">
+                  <input
+                    type="checkbox"
+                    checked={choices.programLoudness}
+                    onChange={(event) => set('programLoudness', event.target.checked)}
+                    className="size-4 shrink-0 accent-acc"
+                  />
+                  Nivelar sonoridad del programa
+                </label>
+                <Field label="Objetivo de sonoridad">
+                  {(p) => (
+                    <Select {...p} disabled={!choices.programLoudness} value={choices.targetI}
+                      onChange={(e) => set('targetI', e.target.value === '-16' ? -16 : -14)}>
+                      <option value={-14}>-14 LUFS · YouTube/Redes</option>
+                      <option value={-16}>-16 LUFS · Podcast</option>
                     </Select>
                   )}
                 </Field>

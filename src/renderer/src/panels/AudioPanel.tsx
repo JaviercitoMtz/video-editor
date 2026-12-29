@@ -5,6 +5,8 @@ import { Button, Tabs } from '@renderer/ui'
 import { IconAnadir, IconAudio, IconClipAudio } from '@renderer/ui/icons'
 import { AudioMixer } from './AudioMixer'
 import { CutReview } from './CutReview'
+import { FillerReview } from './FillerReview'
+import { MusicDucking } from './MusicDucking'
 import { addAssetAtPlayhead, formatDuration } from './MediaBin'
 import { EmptyState, PanelSection, PanelShell } from './PanelShell'
 import { AUDIO_TAB_EVENT, openPanel, takeAudioTabRequest, type AudioTab } from '@renderer/app/editor-events'
@@ -44,7 +46,7 @@ function MusicAndSounds() {
   )
 }
 
-/** Audio: Mezcla por pista, Quitar silencios and Música y sonidos. */
+/** Keep the review selection while moving between audio tools. */
 export function AudioPanel() {
   const [tab, setTab] = useState<AudioTab>('mezcla')
   const [request, setRequest] = useState<{ tab: AudioTab }>()
@@ -79,12 +81,16 @@ export function AudioPanel() {
           onChange={setTab}
           keepMounted
           className="min-h-0 flex-1"
-          listClassName="px-2"
+          listClassName="flex-wrap !px-1 [&>button]:grow [&>button]:px-1 [&>button]:text-label"
           panelClassName="p-3.5"
           items={[
             { id: 'mezcla', label: 'Mezcla', content: <PanelSection title="Mezcla por pista"><AudioMixer /></PanelSection> },
             { id: 'silencios', label: 'Silencios', content: <PanelSection title="Quitar silencios"><CutReview /></PanelSection> },
-            { id: 'musica', label: 'Música', content: <PanelSection title="Música y sonidos"><MusicAndSounds /></PanelSection> }
+            { id: 'muletillas', label: 'Muletillas', content: <PanelSection title="Quitar muletillas"><FillerReview active={tab === 'muletillas'} /></PanelSection> },
+            { id: 'musica', label: 'Música', content: <>
+              <PanelSection title="Bajar música al hablar">{tab === 'musica' && <MusicDucking />}</PanelSection>
+              <PanelSection title="Música y sonidos" className="mt-4 border-t border-line pt-3"><MusicAndSounds /></PanelSection>
+            </> }
           ]}
         />
       </div>

@@ -1,9 +1,12 @@
 import { existsSync, promises as fs } from 'fs'
-import { dirname } from 'path'
+import { tmpdir } from 'os'
+import { dirname, join, resolve } from 'path'
 import { expect, it, vi } from 'vitest'
 import { createProject } from '@shared/document/ops'
 import { referenceChoices } from '@shared/types/reference-preview'
 import { runExport } from '../ffmpeg/runner'
+import { probe } from './media'
+import { verifyRenderedMedia } from './render-verification'
 import { referenceIssue, ReferencePreview } from './reference-preview'
 
 vi.mock('../ffmpeg/runner', () => ({ runExport: vi.fn() }))
@@ -27,12 +30,36 @@ it('renders the full sequence at the requested range, unlinks its private file b
     output = path
     expect(source).toBe(doc)
     expect(settings).toMatchObject({ fps: 24, masterLimiter: false, crf: 23, encodePreset: 'veryfast' })
+    expect(settings?.programLoudness).toBeUndefined()
     expect(range).toEqual(request.range)
     await fs.writeFile(path, 'ok')
   })
   expect(await service.run(1, doc, request, vi.fn())).toEqual({ bytes: new Uint8Array([111, 107]) })
   expect(existsSync(dirname(output))).toBe(false)
 })
+
+it('levels the reference MP4 to the selected -16 LUFS using the real export runner', async ({ onTestFinished }) => {
+  const runner = await vi.importActual<typeof import('../ffmpeg/runner')>('../ffmpeg/runner')
+  vi.mocked(runExport).mockImplementationOnce(runner.runExport)
+  const source = createProject({ name: 'Quiet reference', width: 160, height: 120, fps: 30 })
+  const asset = await probe(resolve(__dirname, '../../../tests/fixtures/sample.mp4'))
+  source.assets = [asset]
+  source.tracks = [{ id: 'video', kind: 'video', clips: [0, 1, 2].map(start => ({
+    id: 'clip' + start, assetId: asset.id, start, inPoint: 0, outPoint: 1, volume: 0.05
+  })) }]
+  const result = await new ReferencePreview().run(1, source, {
+    id: 'quiet', range: { start: 0, end: 3 }, choices: referenceChoices({ encoder: 'software' }),
+    programLoudness: { targetI: -16 }
+  }, vi.fn())
+  if (!('bytes' in result)) throw new Error(JSON.stringify(result))
+  const dir = await fs.mkdtemp(join(tmpdir(), 'reference-audio-'))
+  onTestFinished(() => fs.rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'reference.mp4')
+  await fs.writeFile(path, result.bytes)
+  const report = await verifyRenderedMedia(path)
+  expect(report.valid).toBe(true)
+  expect(Math.abs(report.integratedLufs! + 16)).toBeLessThan(0.6)
+}, 30_000)
 
 it('does not enqueue duplicates or let stale cancellation interrupt another render, and cleans up on failure', async () => {
   const service = new ReferencePreview()

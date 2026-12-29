@@ -36,6 +36,18 @@ interface VideoFrameSource {
 
 const RESYNC_THRESHOLD = 0.3 // seconds of drift before forcing a video seek
 
+export interface TrackLevels {
+  tracks: Record<string, number>
+  master: number
+}
+
+const levelListeners = new Set<(levels: TrackLevels) => void>()
+
+export function subscribeTrackLevels(listener: (levels: TrackLevels) => void): () => void {
+  levelListeners.add(listener)
+  return () => { levelListeners.delete(listener) }
+}
+
 interface AudioGraph {
   source: MediaElementAudioSourceNode
   highpass: BiquadFilterNode
@@ -46,6 +58,7 @@ interface AudioGraph {
   compressor: DynamicsCompressorNode
   gain: GainNode
   pan: StereoPannerNode
+  meter?: { trackId: string; node: AnalyserNode }
 }
 
 // Drives the preview: keeps one <video> per video CLIP (clips on different
@@ -83,6 +96,10 @@ export class PlaybackController {
   private lut = new PreviewLut()
   private audioContext: AudioContext | null = null
   private audioGraphs = new Map<string, AudioGraph>()
+  private masterMeter?: AnalyserNode
+  private trackMeters = new Map<string, AnalyserNode>()
+  private meterSamples?: Float32Array<ArrayBuffer>
+  private lastMeterTime = -Infinity
   private hooks: Hooks
 
   constructor(hooks: Hooks) {
@@ -201,18 +218,75 @@ export class PlaybackController {
     }
   }
 
+  // A parallel branch sums post-pan signals per track, then all tracks into
+  // the master. It never feeds the speakers or changes the playback route.
+  private connectMeter(graph: AudioGraph, trackId: string): void {
+    if (graph.meter?.trackId === trackId) return
+    this.detachMeter(graph)
+    const context = this.audioContext!
+    this.masterMeter ??= context.createAnalyser()
+    let node = this.trackMeters.get(trackId)
+    if (!node) {
+      node = context.createAnalyser()
+      node.connect(this.masterMeter)
+      this.trackMeters.set(trackId, node)
+    }
+    graph.pan.connect(node)
+    graph.meter = { trackId, node }
+  }
+
+  private detachMeter(graph: AudioGraph): void {
+    if (!graph.meter) return
+    const { trackId, node } = graph.meter
+    graph.pan.disconnect(node)
+    graph.meter = undefined
+    for (const other of this.audioGraphs.values()) if (other.meter?.node === node) return
+    node.disconnect()
+    this.trackMeters.delete(trackId)
+  }
+
+  private resetMeters(): void {
+    if (!this.masterMeter) return
+    for (const graph of this.audioGraphs.values()) this.detachMeter(graph)
+    this.masterMeter = undefined
+    this.lastMeterTime = -Infinity
+    for (const listener of levelListeners) listener({ tracks: {}, master: 0 })
+  }
+
+  private publishMeters(ts: number): void {
+    if (!this.masterMeter) return
+    if (!levelListeners.size) return this.resetMeters()
+    if (ts - this.lastMeterTime < 40) return
+    this.lastMeterTime = ts
+    const samples = this.meterSamples ??= new Float32Array(this.masterMeter.fftSize)
+    const peak = (node: AnalyserNode): number => {
+      node.getFloatTimeDomainData(samples)
+      let value = 0
+      for (let i = 0; i < samples.length; i++) value = Math.max(value, Math.abs(samples[i]))
+      return Math.min(1, value)
+    }
+    const tracks: Record<string, number> = Object.create(null)
+    for (const [id, node] of this.trackMeters) tracks[id] = peak(node)
+    const levels = { tracks, master: peak(this.masterMeter) }
+    for (const listener of levelListeners) listener(levels)
+  }
+
   private configureAudio(
     key: string,
     element: HTMLMediaElement,
     processing: AudioProcessing | undefined,
     gain: number,
-    pan: number
+    pan: number,
+    trackId?: string
   ): void {
     const graph = this.ensureAudioGraph(key, element)
     if (!graph) {
       element.volume = Math.max(0, Math.min(1, gain))
       return
     }
+    // Only the program viewer attaches a canvas. Transcript auditions use
+    // a separate controller and must not drive the program meters.
+    if (this.canvas && levelListeners.size && trackId) this.connectMeter(graph, trackId)
     element.volume = 1
     const noise = Math.max(0, Math.min(1, processing?.noiseReduction ?? 0))
     graph.highpass.frequency.value = noise > 0 ? 55 + noise * 165 : 10
@@ -240,6 +314,7 @@ export class PlaybackController {
   private removeAudioGraph(key: string): void {
     const graph = this.audioGraphs.get(key)
     if (!graph) return
+    this.detachMeter(graph)
     graph.source.disconnect()
     graph.pan.disconnect()
     this.audioGraphs.delete(key)
@@ -409,7 +484,7 @@ export class PlaybackController {
           gain *= Math.max(0, (dur - tl) / clip.fadeOut)
         }
         const ownerTrack = this.audioTracks(this.doc).find((track) => track.clips.some((item) => item.id === clip.id))
-        this.configureAudio(`audio:${clip.id}`, a, clip.audio, gain * (ownerTrack?.gain ?? 1), ownerTrack?.pan ?? 0)
+        this.configureAudio(`audio:${clip.id}`, a, clip.audio, gain * (ownerTrack?.gain ?? 1), ownerTrack?.pan ?? 0, ownerTrack?.id)
         if (a.paused) void a.play().catch(() => undefined)
       } else if (!a.paused) {
         a.pause()
@@ -473,6 +548,7 @@ export class PlaybackController {
       this.currentPlayhead = ph
       this.hooks.onAdvance(ph)
       if (ts - this.lastPaintTs >= 1000 / Math.min(60, this.doc?.canvas.fps || 30) - 1) { this.tickPlayback(ph); this.lastPaintTs = ts }
+      if (this.masterMeter) this.publishMeters(ts)
       this.raf = requestAnimationFrame(loop)
     }
     this.raf = requestAnimationFrame(loop)
@@ -519,7 +595,8 @@ export class PlaybackController {
         v,
         clip.audio,
         clipGain * (ramp ?? 1) * (ownerTrack?.gain ?? 1),
-        ownerTrack?.pan ?? 0
+        ownerTrack?.pan ?? 0,
+        ownerTrack?.id
       )
       if (v.paused) void v.play().catch(() => undefined)
     }
@@ -541,6 +618,7 @@ export class PlaybackController {
   }
 
   private stopVideos(): void {
+    this.resetMeters()
     for (const v of this.videos.values()) {
       if (!v.paused) v.pause()
       v.muted = true
@@ -624,6 +702,19 @@ export class PlaybackController {
           const sepia = Math.abs(temperature) * 0.22
           const hue = temperature * -12 + tint * 18
           tctx.filter = `${gamma === 1 ? '' : this.gamma.filter(gamma) + ' '}brightness(${b}) contrast(${c}) saturate(${s}) sepia(${sepia}) hue-rotate(${hue}deg)`
+        }
+        if (layer.clip.imageEffect) {
+          const image = samplePixelEffect(layer.clip.imageEffect, playhead - layer.clip.start, canvas.height)
+          const filter =
+            image.colorFilter ||
+            (image.blur
+              ? `blur(${image.blur}px)`
+              : image.brightness
+                ? `brightness(${1 + image.brightness})`
+                : image.glitchShift
+                  ? `drop-shadow(${image.glitchShift}px 0 cyan) drop-shadow(-${image.glitchShift}px 0 red)`
+                  : '')
+          if (filter) tctx.filter = (tctx.filter === 'none' ? '' : `${tctx.filter} `) + filter
         }
         // Same model as the export compiler: scale to fit × scale, rotate
         // about the clip center, offset from the canvas center by (x, y).
@@ -814,6 +905,7 @@ export class PlaybackController {
   dispose(): void {
     this.gamma.dispose()
     this.lut.dispose()
+    this.resetMeters()
     this.playing = false
     cancelAnimationFrame(this.raf)
     for (const v of this.videos.values()) { v.dataset.disposed = 'true'; v.pause(); v.removeAttribute('src'); v.load() }

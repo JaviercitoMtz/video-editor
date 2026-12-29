@@ -1,5 +1,6 @@
 import { clipIssue, isRecord, projectDocumentIssue, rectangleIssue } from '@shared/document/validation'
-import type { AgentCommand } from '@shared/agent/commands'
+import { COMMAND_CATALOG, captureRequest, type AgentCommand } from '@shared/agent/commands'
+import { capturePreview } from '@renderer/player/frame-capture'
 import { findTextPreset } from '@shared/subtitles/text-presets'
 import { titleTemplateFields } from '@shared/subtitles/title-templates'
 import { fileSubtitleStyle, parseSubtitles, SubtitleFileError } from '@shared/subtitles/files'
@@ -65,6 +66,29 @@ function assertSafeValue(value: unknown, field: string, depth = 0): void {
   }
 }
 
+function assertPatch(value: unknown, field: string, kind: 'marker' | 'track'): void {
+  if (!isRecord(value) || !Object.keys(value).length) throw invalidField(field, 'a non-empty object', value)
+  for (const [key, item] of Object.entries(value)) {
+    const path = field + '.' + key
+    if (kind === 'marker') {
+      if (key === 'time') {
+        if (typeof item !== 'number' || item < 0) throw invalidField(path, 'finite seconds >= 0', item)
+      } else if (key === 'color') {
+        if (!isSolidColor(item)) throw invalidField(path, 'a #RRGGBB color', item)
+      } else if (key === 'label') {
+        if (typeof item !== 'string') throw invalidField(path, 'a string', item)
+      } else throw invalidField(field, 'only time, label and color', key)
+    } else if (key === 'gain' || key === 'pan') {
+      const [min, max] = key === 'gain' ? [0, 2] : [-1, 1]
+      if (typeof item !== 'number' || item < min || item > max) throw invalidField(path, `in the range [${min}, ${max}]`, item)
+    } else if (key === 'name') {
+      if (typeof item !== 'string') throw invalidField(path, 'a string', item)
+    } else if (['locked', 'hidden', 'muted'].includes(key)) {
+      if (typeof item !== 'boolean') throw invalidField(path, 'a boolean', item)
+    } else throw invalidField(field, 'only name, locked, hidden, muted, gain and pan', key)
+  }
+}
+
 function assertCommand(value: unknown): asserts value is AgentCommand {
   const op = isRecord(value) ? value.op : undefined
   assertSafeValue(value, typeof op === 'string' && /^[A-Za-z]{1,40}$/.test(op) ? op : 'command')
@@ -81,7 +105,56 @@ function assertCommand(value: unknown): asserts value is AgentCommand {
     if (optional && command[field] === undefined) return
     if (typeof command[field] !== 'string') throw invalid(field, 'a string')
   }
+  const onlyFields = (fields: object) => {
+    for (const key of Object.keys(command)) {
+      if (key !== 'op' && !Object.hasOwn(fields, key)) throw invalidField(String(command.op), 'only fields listed in /capabilities', key)
+    }
+  }
   switch (command.op) {
+    case 'addMarker':
+      onlyFields(COMMAND_CATALOG.operations.addMarker)
+      finite('time'); string('label', true)
+      if ((command.time as number) < 0) throw invalid('time', '>= 0 seconds')
+      if (command.color !== undefined && !isSolidColor(command.color)) throw invalid('color', 'a #RRGGBB color')
+      break
+    case 'updateMarker': case 'removeMarker':
+      onlyFields(COMMAND_CATALOG.operations[command.op])
+      string('markerId')
+      if (command.op === 'updateMarker') assertPatch(command.patch, 'updateMarker.patch', 'marker')
+      break
+    case 'updateTrack':
+      onlyFields(COMMAND_CATALOG.operations.updateTrack)
+      string('trackId')
+      assertPatch(command.patch, 'updateTrack.patch', 'track')
+      break
+    case 'groupClips': case 'ungroupClips': {
+      onlyFields(COMMAND_CATALOG.operations[command.op])
+      if (command.op === 'ungroupClips') {
+        if ((command.clipIds === undefined) === (command.groupId === undefined)) {
+          throw invalid('groupId', 'exactly one of groupId or clipIds')
+        }
+        if (command.groupId !== undefined) {
+          if (typeof command.groupId !== 'string' || !command.groupId) throw invalid('groupId', 'a non-empty group ID')
+          break
+        }
+      }
+      const min = command.op === 'groupClips' ? 2 : 1
+      const ids = command.clipIds
+      if (!Array.isArray(ids) || ids.length < min || ids.some(id => typeof id !== 'string' || !id) ||
+          new Set(ids).size !== ids.length) throw invalid('clipIds', `at least ${min} distinct clip IDs`)
+      break
+    }
+    case 'setCanvas':
+      onlyFields(COMMAND_CATALOG.operations.setCanvas)
+      for (const key of ['width', 'height']) {
+        const size = command[key]
+        if (typeof size !== 'number' || !Number.isInteger(size) || size < 64 || size > 7680 || size % 2) {
+          throw invalid(key, 'an even integer from 64 to 7680')
+        }
+      }
+      finite('fps', true)
+      if ((command.fps as number) < 1 || (command.fps as number) > 240) throw invalid('fps', 'in the range [1, 240]')
+      break
     case 'addAsset':
       if (typeof command.asset !== 'object' || command.asset === null) throw invalid('asset', 'an object')
       break
@@ -244,6 +317,7 @@ interface CommandResult extends Partial<ClipPlacement> {
   updatedClipIds?: string[]
   range?: TimeRange
   groupId?: string
+  markerId?: string
   cameras?: { angle: number; clipId: string; audioClipId?: string }[]
 }
 
@@ -304,7 +378,74 @@ function creation(before: ProjectDocument, clipId?: string, requestedStart?: num
 
 function runCommand(cmd: AgentCommand, cutSequenceId?: string | null): CommandResult {
   const st = useEditorStore.getState()
+  if (st.activeSequenceId !== null && (cmd.op === 'setCanvas' || cmd.op === 'addMarker' ||
+      cmd.op === 'updateMarker' || cmd.op === 'removeMarker')) {
+    throw new CommandRejected(invalidField(cmd.op, 'used on the main timeline', st.activeSequenceId),
+      { applied: false, reason: 'sequence_scope' })
+  }
   switch (cmd.op) {
+    case 'addMarker': {
+      st.addMarker(cmd.time, cmd.label)
+      const existing = new Set(st.doc.markers?.map(marker => marker.id))
+      const markerId = useEditorStore.getState().doc.markers!.find(marker => !existing.has(marker.id))!.id
+      if (cmd.color !== undefined) st.updateMarker(markerId, { color: cmd.color })
+      return { applied: true, markerId }
+    }
+    case 'updateMarker': case 'removeMarker':
+      if (!st.doc.markers?.some(marker => marker.id === cmd.markerId)) {
+        throw invalidField(cmd.op + '.markerId', 'an existing marker ID', cmd.markerId)
+      }
+      if (cmd.op === 'updateMarker') st.updateMarker(cmd.markerId, cmd.patch)
+      else st.removeMarker(cmd.markerId)
+      return { applied: true, markerId: cmd.markerId }
+    case 'updateTrack':
+      if (!st.doc.tracks.some(track => track.id === cmd.trackId)) {
+        throw invalidField('updateTrack.trackId', 'an existing track ID', cmd.trackId)
+      }
+      st.updateTrackState(cmd.trackId, cmd.patch)
+      return { applied: true, trackId: cmd.trackId }
+    case 'groupClips': case 'ungroupClips': {
+      const field = cmd.op + (cmd.clipIds ? '.clipIds' : '.groupId')
+      const members = st.doc.tracks.flatMap(track => track.clips.map(clip => ({ track, clip })))
+      const byId = new Map(members.map(member => [member.clip.id, member]))
+      const groups = new Set<string>()
+      if (cmd.op === 'ungroupClips') {
+        if (cmd.groupId) groups.add(cmd.groupId)
+        for (const id of cmd.clipIds ?? []) {
+          const group = byId.get(id)?.clip.groupId
+          if (!group) throw invalidField(field, 'existing grouped clip IDs', id)
+          groups.add(group)
+        }
+      }
+      // Like the UI, ungroup resolves every member, including unselected peers.
+      const ids = cmd.op === 'groupClips' ? cmd.clipIds : members
+        .filter(({ clip }) => clip.groupId && groups.has(clip.groupId)).map(({ clip }) => clip.id)
+      if (!ids.length) throw invalidField(field, 'an existing group ID', cmd.op === 'ungroupClips' && cmd.groupId)
+      for (const id of ids) {
+        const member = byId.get(id)
+        if (!member || member.track.locked || member.clip.origin?.accepted ||
+            (member.clip.sequenceId ?? null) !== st.activeSequenceId) {
+          throw invalidField(field, 'editable clips on unlocked tracks in the active sequence', id)
+        }
+      }
+      // Use the store's setClipGroup gesture without expanding explicitly requested IDs to linked clips.
+      useEditorStore.setState({ selectedClipIds: ids })
+      if (cmd.op === 'groupClips') st.groupSelected()
+      else st.ungroupSelected()
+      useEditorStore.setState({ selectedClipIds: st.selectedClipIds, selectedClipId: st.selectedClipId })
+      const groupId = findClip(useEditorStore.getState().doc, ids[0])?.clip.groupId
+      if (cmd.op === 'groupClips' ? !groupId : groupId) throw invalidField(field, 'an editable group', ids)
+      return { applied: true, updatedClipIds: ids, ...(groupId ? { groupId } : {}) }
+    }
+    case 'setCanvas': {
+      st.setCanvasSize(cmd.width, cmd.height)
+      // The size commit advances the store revision. Complete its canvas within the same gesture.
+      if (cmd.fps !== undefined && cmd.fps !== st.doc.canvas.fps) {
+        const doc = useEditorStore.getState().doc
+        useEditorStore.setState({ doc: { ...doc, canvas: { ...doc.canvas, fps: cmd.fps } } })
+      }
+      break
+    }
     case 'addAsset':
       st.addAsset(cmd.asset)
       break
@@ -724,6 +865,20 @@ export async function handleAgentAction(
   signal?: AbortSignal
 ): Promise<unknown> {
   if (action === 'getDoc') return snapshot()
+  if (action === 'capturePreview') {
+    if (!isRecord(payload) || !isRecord(payload.request) ||
+        (payload.request.kind !== 'frame' && payload.request.kind !== 'contactSheet')) {
+      throw invalidField('capturePreview.request', 'a frame or contactSheet request', payload)
+    }
+    const target = payload.expectedTarget as (DocumentTarget & { rendererSession?: string }) | undefined
+    if (target?.rendererSession !== undefined && target.rendererSession !== rendererSession) {
+      throw new EditorConflict('revision_conflict', 'The editor reloaded. Retry on the current timeline.')
+    }
+    if (target) assertDocumentTarget(target)
+    const result = await capturePreview(captureRequest(payload.request.kind, payload.request), signal)
+    if (target) assertDocumentTarget(target)
+    return result
+  }
   // Subtitle macros (local Whisper). 'transcribe' is read-only; 'autoSubtitles'
   // applies everything as one undo step (gesture managed inside the helper).
   if (action === 'transcribe') {

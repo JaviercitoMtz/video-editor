@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { multicamSyncApi } from './multicam-sync'
 import { motionTrackingApi } from './motion-tracking'
 import type { Asset, CanvasSpec, ProjectDocument, TextClip } from '@shared/types/document'
@@ -6,6 +6,7 @@ import type { SubtitleFormat } from '@shared/subtitles/files'
 import type { PreviousReel } from '@shared/reel/convert'
 import type { ReelNotice } from '@shared/reel/reel'
 import type { ReferenceRequest, ReferenceResult } from '@shared/types/reference-preview'
+import type { TimeRange } from '@shared/document/ops'
 
 export type ExportResult =
   | { canceled: true }
@@ -22,6 +23,19 @@ export interface ExportSettings {
   scalePercent?: number
   fps?: number
   masterLimiter?: boolean | { ceilingDb?: number; attackMs?: number; releaseMs?: number }
+  programLoudness?: boolean | {
+    targetI?: number
+    targetTp?: number
+    targetLra?: number
+    measured?: { input_i: number; input_lra: number; input_tp: number; input_thresh: number; target_offset: number }
+  }
+}
+
+export interface ExportBatchItem {
+  fileName: string
+  sequenceId?: string
+  range?: TimeRange
+  settings?: ExportSettings
 }
 
 export interface ExportProgressUpdate {
@@ -54,6 +68,10 @@ const api = {
   mediaExists: (filePaths: string[]): Promise<boolean[]> =>
     ipcRenderer.invoke('media:exists', filePaths),
   pickMedia: (): Promise<Asset[]> => ipcRenderer.invoke('media:pick'),
+  importDropped: async (files: File[]): Promise<{ assets: Asset[]; warning: string | null }> => {
+    const paths = Array.from(files, file => webUtils.getPathForFile(file))
+    return ipcRenderer.invoke('media:importDropped', paths)
+  },
   pickLut: (): Promise<string | null> => ipcRenderer.invoke('media:pickLut'),
   previewCube: (path: string): Promise<string | null> => ipcRenderer.invoke('reference:cube', path),
   renderReference: (doc: ProjectDocument, request: ReferenceRequest): Promise<ReferenceResult> =>
@@ -64,16 +82,18 @@ const api = {
     ipcRenderer.on('reference:progress', handler)
     return () => ipcRenderer.removeListener('reference:progress', handler)
   },
-  exportVideo: async (doc: ProjectDocument, settings?: ExportSettings, onDestinationConfirmed?: () => void): Promise<ExportResult> => {
+  exportVideo: async (doc: ProjectDocument, settings?: ExportSettings, onDestinationConfirmed?: () => void, range?: TimeRange): Promise<ExportResult> => {
     const channel = 'export:destination-confirmed'
     const confirm = (): void => onDestinationConfirmed?.()
     ipcRenderer.once(channel, confirm)
     try {
-      return await ipcRenderer.invoke('export:run', doc, settings)
+      return await ipcRenderer.invoke('export:run', doc, settings, range)
     } finally {
       ipcRenderer.removeListener(channel, confirm)
     }
   },
+  exportBatch: (doc: ProjectDocument, items: ExportBatchItem[]): Promise<ExportResult> =>
+    ipcRenderer.invoke('export:runBatch', doc, items),
   onPrepareExportSubtitles: (prepare: (clips: TextClip[], canvas: CanvasSpec) => Promise<string>): void => {
     ipcRenderer.on('export:prepare-subtitles', async (event, { clips, canvas }) => {
       const port = event.ports[0]
@@ -91,6 +111,8 @@ const api = {
   },
   saveSubtitles: (format: SubtitleFormat, content: string): Promise<SaveResult> =>
     ipcRenderer.invoke('subtitles:save', format, content),
+  savePng: (base64: string, defaultName?: string): Promise<SaveResult> =>
+    ipcRenderer.invoke('image:savePng', base64, defaultName),
   saveProject: (doc: ProjectDocument): Promise<SaveResult> =>
     ipcRenderer.invoke('project:save', doc),
   saveProjectTo: (doc: ProjectDocument, path: string): Promise<{ ok: true; path: string }> =>

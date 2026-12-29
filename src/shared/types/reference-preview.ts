@@ -29,6 +29,14 @@ export interface ReferenceRequest {
   id: string
   range: TimeRange
   choices: ReferenceChoices
+  programLoudness?: { targetI: -14 | -16 }
+}
+
+// ExportButton stores the switch and target separately, even when disabled.
+export function referenceProgramLoudness(value: unknown): ReferenceRequest['programLoudness'] {
+  const saved = value as { programLoudness?: unknown; targetI?: unknown } | null
+  if (saved?.programLoudness !== true) return
+  return { targetI: saved.targetI === -16 ? -16 : -14 }
 }
 
 export type ReferenceResult =

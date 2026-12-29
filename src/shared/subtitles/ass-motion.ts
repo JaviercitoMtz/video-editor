@@ -40,6 +40,7 @@ export function motionTags(
     // Keep the same fade approximation as the non-moving ASS typewriter.
     const alpha = Math.round(255 * (1 - Math.min(pose.alpha, pose.typewriter)))
     return {
+      rotation: -pose.rotation,
       pos: `${Math.round(pose.px)},${Math.round(pose.py + lineOffset)}`,
       alpha: `\\alpha&H${alpha.toString(16).padStart(2, '0')}&`,
       scale: Math.round(Math.max(0, pose.scale) * 1000) / 10
@@ -50,7 +51,9 @@ export function motionTags(
   let tags = a.pos === b.pos ? `\\pos(${a.pos})` : `\\move(${a.pos},${b.pos})`
   if (a.alpha !== b.alpha || a.alpha !== '\\alpha&H00&') tags += a.alpha
   if (a.scale !== b.scale || a.scale !== 100) tags += scale(a.scale)
-  const changes = (a.alpha !== b.alpha ? b.alpha : '') + (a.scale !== b.scale ? scale(b.scale) : '')
+  const angle = (v: number) => `\\frz${Number(v.toFixed(4))}`
+  if (a.rotation || b.rotation) tags += angle(a.rotation)
+  const changes = (a.rotation !== b.rotation ? angle(b.rotation) : '') + (a.alpha !== b.alpha ? b.alpha : '') + (a.scale !== b.scale ? scale(b.scale) : '')
   if (changes) tags += `\\t(0,${Math.round((interval.end - interval.start) * 1000)},${changes})`
   return tags
 }

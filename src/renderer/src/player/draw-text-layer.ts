@@ -8,12 +8,13 @@ export function drawTextLayer(
   canvas: Pick<CanvasSpec, 'width' | 'height'>, pixelScale = 1
 ): void {
   const s = clip.style
-  const { alpha, scale, typewriter, px, py, lineHeight } = textLayerPose(clip, playhead, canvas)
+  const { alpha, scale, typewriter, px, py, lineHeight, rotation } = textLayerPose(clip, playhead, canvas)
 
   ctx.save()
   ctx.globalAlpha = alpha
-  if (scale !== 1) {
+  if (scale !== 1 || rotation) {
     ctx.translate(px, py)
+    if (rotation) ctx.rotate((rotation * Math.PI) / 180)
     ctx.scale(scale, scale)
     ctx.translate(-px, -py)
   }

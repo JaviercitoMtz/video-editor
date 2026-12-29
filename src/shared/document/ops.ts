@@ -64,42 +64,76 @@ function cropScalarKeyframes(
   )
 }
 
-function interpolateKeyframe(points: Keyframe[], time: number): Keyframe {
-  const sorted = [...points].sort((left, right) => left.t - right.t)
-  if (time <= sorted[0].t) return { ...sorted[0], t: time }
-  const last = sorted[sorted.length - 1]
-  if (time >= last.t) return { ...last, t: time }
-  const rightIndex = sorted.findIndex((point) => point.t >= time)
-  const left = sorted[rightIndex - 1]
-  const right = sorted[rightIndex]
-  const progress = (time - left.t) / Math.max(1e-9, right.t - left.t)
-  return {
-    t: time,
-    x: left.x + (right.x - left.x) * progress,
-    y: left.y + (right.y - left.y) * progress,
-    scale: left.scale + (right.scale - left.scale) * progress,
-    rotation: left.rotation + (right.rotation - left.rotation) * progress,
-    opacity: left.opacity + (right.opacity - left.opacity) * progress
-  }
-}
-
 function cropKeyframes(
-  points: Keyframe[] | undefined,
+  video: VideoClip,
   from: number,
   to: number
 ): Keyframe[] | undefined {
+  const points = video.keyframes
   if (!points?.length) return points
+  const eps = 1e-6
+  const sorted = [...points].sort((a, b) => a.t - b.t)
+  const exact = (time: number) => sorted.find(point => Math.abs(point.t - time) <= eps)
+  const sampleAt = (time: number, ease?: Keyframe['ease']): Keyframe => {
+    const frame = { t: time - from, ...sampleClipProps(video, time) }
+    return ease ? { ...frame, ease } : frame
+  }
   const duration = Math.max(0, to - from)
-  const inside = points
-    .filter((point) => point.t > from + 1e-6 && point.t < to - 1e-6)
-    .map((point) => ({ ...point, t: point.t - from }))
-  return [
-    { ...interpolateKeyframe(points, from), t: 0 },
-    ...inside,
-    { ...interpolateKeyframe(points, to), t: duration }
-  ].filter(
-    (point, index, all) => index === 0 || Math.abs(point.t - all[index - 1].t) > 1e-6
-  )
+  if (duration <= eps) return [sampleAt(from, exact(from)?.ease)]
+  const out: Keyframe[] = []
+  const push = (frame: Keyframe): void => {
+    const prev = out[out.length - 1]
+    if (prev && Math.abs(prev.t - frame.t) <= eps) {
+      if (frame.ease && !prev.ease) prev.ease = frame.ease
+      return
+    }
+    out.push(frame)
+  }
+
+  if (from < sorted[0].t - eps || from >= sorted[sorted.length - 1].t - eps) {
+    push(sampleAt(from, exact(from)?.ease))
+  }
+  for (let i = 0; i < sorted.length; i++) {
+    const a = sorted[i]
+    const b = sorted[i + 1]
+    if (!b) {
+      if (a.t >= from - eps && a.t <= to + eps) push(sampleAt(a.t, a.ease))
+      break
+    }
+    if (b.t <= from + eps || a.t >= to - eps) continue
+    const segStart = Math.max(a.t, from)
+    const segEnd = Math.min(b.t, to)
+    const cutLeft = segStart > a.t + eps
+    const cutRight = segEnd < b.t - eps
+    const ease = a.ease
+    const curved = !!ease && ease !== 'linear'
+    // Untouched segments, linear spans, right-trimmed ease-in, and left-trimmed
+    // ease-out keep their exact analytical shape with just their endpoints.
+    const exactEase =
+      !curved ||
+      (!cutLeft && !cutRight) ||
+      (ease === 'ease-in' && !cutLeft) ||
+      (ease === 'ease-out' && !cutRight)
+    if (exactEase) {
+      push(sampleAt(segStart, curved ? ease : undefined))
+      push(sampleAt(segEnd))
+    } else {
+      // A sliced non-self-similar eased sub-segment cannot be represented by a
+      // single ease token; bake dense linear samples along the real curve.
+      const span = segEnd - segStart
+      const steps = Math.max(8, Math.min(32, Math.ceil(span * 8)))
+      for (let s = 0; s <= steps; s++) {
+        push(sampleAt(segStart + (span * s) / steps))
+      }
+    }
+  }
+  if (!out.length || out[out.length - 1].t < duration - eps) {
+    push(sampleAt(to, exact(to)?.ease))
+  } else {
+    const endMatch = exact(to)
+    if (endMatch?.ease) out[out.length - 1].ease = endMatch.ease
+  }
+  return out
 }
 
 function cropWords(
@@ -120,14 +154,39 @@ function cropWords(
 
 // Keep clip-relative animation/audio/subtitle timing attached to the same
 // content when an edit removes material from either edge.
-function cropClipAutomation(clip: AnyClip, kind: TrackKind, from: number, to: number): void {
+function cropClipAutomation(
+  clip: AnyClip, kind: TrackKind, from: number, to: number,
+  { keepIn = true, keepOut = true, factor = 1 } = {}
+): void {
+  const retime = <T extends { t: number }>(points?: T[]) =>
+    factor === 1 ? points : points?.map(point => ({ ...point, t: point.t * factor }))
+  if ('outPoint' in clip) {
+    clip.volumeKeyframes = retime(cropScalarKeyframes(clip.volumeKeyframes, from, to))
+  }
   if (kind === 'video') {
     const video = clip as VideoClip
-    video.keyframes = cropKeyframes(video.keyframes, from, to)
-    video.volumeKeyframes = cropScalarKeyframes(video.volumeKeyframes, from, to)
-  } else if (kind === 'audio') {
-    const audio = clip as TimedClip
-    audio.volumeKeyframes = cropScalarKeyframes(audio.volumeKeyframes, from, to)
+    video.keyframes = retime(cropKeyframes(video, from, to))
+    for (const key of ['effect', 'imageEffect'] as const) {
+      const effect = video[key]
+      if (effect?.intensityKeyframes?.length) {
+        video[key] = {
+          ...effect,
+          intensityKeyframes: retime(cropScalarKeyframes(effect.intensityKeyframes, from, to))
+        }
+      }
+    }
+    // Trimming moves both transitions to the new edges. A fragment only
+    // inherits the edges it shares with the original clip.
+    if (video.transitionIn) {
+      video.transitionIn = keepIn
+        ? { ...video.transitionIn, duration: Math.min(video.transitionIn.duration, to - from) * factor }
+        : undefined
+    }
+    if (video.transitionOut) {
+      video.transitionOut = keepOut
+        ? { ...video.transitionOut, duration: Math.min(video.transitionOut.duration, to - from) * factor }
+        : undefined
+    }
   } else if (kind === 'text') {
     const text = clip as TextClip
     if (text.motionPath?.length) text.motionPath = trimTextMotion(text.motionPath, from, to)
@@ -589,27 +648,8 @@ function timedWindowsCollide(doc: ProjectDocument, windows: ClipWindow[]): boole
 }
 
 function retimeRampPiece(piece: TimedClip, kind: TrackKind, from: number, to: number, factor: number, first: boolean, last: boolean): void {
-  cropClipAutomation(piece, kind, from, to)
-  const retime = <T extends { t: number }>(point: T) => ({ ...point, t: point.t * factor })
-  piece.volumeKeyframes = piece.volumeKeyframes?.map(retime)
-  if (kind === 'video') {
-    const video = piece as VideoClip
-    video.keyframes = video.keyframes?.map(retime)
-    if (video.effect?.intensityKeyframes?.length) {
-      video.effect = {
-        ...video.effect,
-        intensityKeyframes: cropScalarKeyframes(video.effect.intensityKeyframes, from, to)?.map(retime)
-      }
-    }
-    const transitionIn = video.transitionIn
-    const transitionOut = video.transitionOut
-    video.transitionIn = first && transitionIn
-      ? { ...transitionIn, duration: Math.min(transitionIn.duration, to - from) * factor }
-      : undefined
-    video.transitionOut = last && transitionOut
-      ? { ...transitionOut, duration: Math.min(transitionOut.duration, to - from) * factor }
-      : undefined
-  } else {
+  cropClipAutomation(piece, kind, from, to, { keepIn: first, keepOut: last, factor })
+  if (kind === 'audio') {
     const audio = piece as AudioClip
     audio.fadeIn = first && audio.fadeIn !== undefined ? Math.min(audio.fadeIn, to - from) * factor : undefined
     audio.fadeOut = last && audio.fadeOut !== undefined ? Math.min(audio.fadeOut, to - from) * factor : undefined
@@ -930,8 +970,8 @@ export function splitClip(
           inPoint: splitSource,
           linkId: secondLinkId
         }
-        cropClipAutomation(second, kind, relativeSplit, oldDuration)
-        cropClipAutomation(clip, kind, 0, relativeSplit)
+        cropClipAutomation(second, kind, relativeSplit, oldDuration, { keepIn: false })
+        cropClipAutomation(clip, kind, 0, relativeSplit, { keepOut: false })
         clips[idx] = { ...clip, outPoint: splitSource }
         clips.splice(idx + 1, 0, second)
         return second
@@ -1579,8 +1619,8 @@ export function insertTime(
             linkId: tailLinkId,
             groupId: tailGroupId
           }
-          cropClipAutomation(head, track.kind, 0, at - clip.start)
-          cropClipAutomation(tail, track.kind, at - clip.start, oldDuration)
+          cropClipAutomation(head, track.kind, 0, at - clip.start, { keepOut: false })
+          cropClipAutomation(tail, track.kind, at - clip.start, oldDuration, { keepIn: false })
           next.push(head, tail)
         } else {
           const head = { ...clip, end: at }
@@ -1723,7 +1763,7 @@ export function overwriteClips(
               linkId: headLinkId,
               groupId: headGroupId
             }
-            cropClipAutomation(head, track.kind, 0, start - clip.start)
+            cropClipAutomation(head, track.kind, 0, start - clip.start, { keepOut: false })
             next.push(head)
           } else {
             const head = { ...clip, end: start, linkId: headLinkId, groupId: headGroupId }
@@ -1741,7 +1781,7 @@ export function overwriteClips(
               linkId: tailLinkId,
               groupId: tailGroupId
             }
-            cropClipAutomation(tail, track.kind, end - clip.start, oldDuration)
+            cropClipAutomation(tail, track.kind, end - clip.start, oldDuration, { keepIn: false })
             next.push(tail)
           } else {
             const tail = {
@@ -1942,7 +1982,7 @@ export function slideClip(
   })
 }
 
-const KF_EPSILON = 1 / 30 // keyframes closer than ~a frame replace each other
+const keyTolerance = (doc: ProjectDocument) => 0.5 / doc.canvas.fps
 
 // Insert or replace a keyframe on a video clip, kept sorted by time.
 export function upsertKeyframe(
@@ -1956,7 +1996,7 @@ export function upsertKeyframe(
       const clip = track.clips.find((c) => c.id === clipId)
       if (!clip) continue
       const kfs = clip.keyframes ?? []
-      const idx = kfs.findIndex((k) => Math.abs(k.t - kf.t) < KF_EPSILON)
+      const idx = kfs.findIndex((k) => Math.abs(k.t - kf.t) < keyTolerance(doc))
       if (idx !== -1) kfs[idx] = kf
       else kfs.push(kf)
       kfs.sort((a, b) => a.t - b.t)
@@ -1974,7 +2014,7 @@ export function removeKeyframe(doc: ProjectDocument, clipId: string, t: number):
       if (track.kind !== 'video') continue
       const clip = track.clips.find((c) => c.id === clipId)
       if (!clip || !clip.keyframes) continue
-      const next = clip.keyframes.filter((k) => Math.abs(k.t - t) >= KF_EPSILON)
+      const next = clip.keyframes.filter((k) => Math.abs(k.t - t) >= keyTolerance(doc))
       clip.keyframes = next.length > 0 ? next : undefined
       return
     }
@@ -2122,6 +2162,7 @@ export function removeTimeRanges(
   const merged = mergeTimeRanges(ranges)
 
   return produce(doc, (d) => {
+    const originalCurves = new Map<string, Keyframe[]>()
     // Back to front so earlier ranges aren't invalidated by the shifts.
     for (const r of merged.reverse()) {
       if (!sequenceId && d.markers?.some(marker => marker.time >= r.start)) {
@@ -2150,6 +2191,13 @@ export function removeTimeRanges(
           if (ce <= r.start) {
             next.push(c)
             continue
+          }
+          // Only a retained head can be cut again by an earlier range. Its
+          // time origin is unchanged, so sample the original eased curve.
+          if (merged.length > 1 && cs < r.end && 'keyframes' in c && c.keyframes?.length) {
+            const source = originalCurves.get(c.id)
+            if (source) c.keyframes = source
+            else if (cs < r.start) originalCurves.set(c.id, c.keyframes)
           }
           changed = true
           if (cs >= r.end) {
@@ -2182,9 +2230,9 @@ export function removeTimeRanges(
                 tailSegments.set(id, segmentId)
                 tail.multicam = { ...c.multicam, segmentId }
               }
-              cropClipAutomation(tail, track.kind, r.end - cs, oldDuration)
+              cropClipAutomation(tail, track.kind, r.end - cs, oldDuration, { keepIn: false })
               keepFragment(tail)
-              cropClipAutomation(c, track.kind, 0, r.start - cs)
+              cropClipAutomation(c, track.kind, 0, r.start - cs, { keepOut: false })
               c.outPoint = c.inPoint + (r.start - cs) * speed
             } else {
               const tail = { ...c, id: genId('text'), start: r.start, end: r.start + (ce - r.end) }
@@ -2196,13 +2244,13 @@ export function removeTimeRanges(
             keepFragment(c)
           } else if (cs < r.start) {
             // crosses the range start — keep the head
-            cropClipAutomation(c, track.kind, 0, r.start - cs)
+            cropClipAutomation(c, track.kind, 0, r.start - cs, { keepOut: false })
             if ('outPoint' in c) c.outPoint = c.inPoint + (r.start - cs) * speed
             else c.end = r.start
             keepFragment(c)
           } else {
             // crosses the range end — keep the tail, landed at the seam
-            cropClipAutomation(c, track.kind, r.end - cs, oldDuration)
+            cropClipAutomation(c, track.kind, r.end - cs, oldDuration, { keepIn: false })
             if ('outPoint' in c) {
               c.inPoint += (r.end - cs) * speed
               c.start = r.start
